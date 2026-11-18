@@ -11,11 +11,11 @@ import { planBlock, limitText } from "./coach-logic.js";
 import { cleanAvatar } from "./picture.js";
 import { fmtItem } from "./plans.js";
 import { startShare } from "./groups.js";
-import { planUpload, uploadError, cleanShared, sharedPlan, searchTerm } from "./market-logic.js";
+import { planUpload, uploadError, cleanShared, sharedPlan, searchTerm, searchFilter, bestGoal, cleanGoals, cleanKind, KINDS, GOALS, MAX_GOALS, goalLabel, kindLabel } from "./market-logic.js";
 
 export const marketOn = configured;
 
-const LIST = "id,title,summary,listed,created_at,updated_at,author:profiles(id,name)";
+const LIST = "id,title,summary,kind,goals,listed,created_at,updated_at,author:profiles(id,name)";
 const LIST_MAX = 50;
 
 let ctx = null;
@@ -25,7 +25,7 @@ export function registerPlans(p) { plans = p; }
 
 // view: null (closed) | "list" | "plan". from: where a shared plan's page was opened from.
 // busy: the id of his plan being sent up right now; errFor: the plan whose Share block shows `error`.
-const M = { view: null, from: "list", list: null, q: "", error: "", errFor: "", row: null, plan: null, note: "", seq: 0, busy: "" };
+const M = { view: null, from: "list", list: null, q: "", kind: "", error: "", errFor: "", row: null, plan: null, note: "", seq: 0, busy: "", tagsOpen: "", tagNote: "" };
 const avatars = new Map();
 
 export const marketOpen = () => M.view != null;
@@ -55,7 +55,30 @@ export function shareBlockHtml(plan) {
   if (!marketOn) return "";
   const listed = Boolean(plan.pub && plan.listed);
   const err = M.error && M.busy === "" && M.errFor === plan.id ? `<p class="formerr" role="alert">${esc(M.error)}</p>` : "";
+  const tags = plan.tags ?? { kind: "other", goals: [] };
+  const off = M.busy ? " disabled" : "";
+  const chip = (act, attr, label, on) => `<button type="button" class="chip${on ? " on" : ""}" data-act="${act}" ${attr} data-plan="${plan.id}" aria-pressed="${on}"${off}>${esc(label)}</button>`;
+  const goalKeys = [...GOALS.map((x) => x.key), ...tags.goals.filter((k) => !GOALS.some((x) => x.key === k))];
+  // Folded behind one row (Keli's existing plans shouldn't grow 27 chips); open, it stays open while he taps.
+  const open = M.tagsOpen === plan.id;
+  const said = [tags.kind !== "other" ? kindLabel(tags.kind) : "", ...tags.goals.map(goalLabel)].filter(Boolean).join(" · ");
+  const toggle = `
+    <ul class="card rows">
+      <li><button type="button" class="row" data-act="m-tags" data-plan="${plan.id}" aria-expanded="${open}">
+        <span class="rtext"><b>Type and goals</b><small>${said ? esc(said) : "How members find it in the marketplace"}</small></span>${ctx.RIGHT}
+      </button></li>
+    </ul>`;
+  const picker = !open ? toggle : `${toggle}
+    <h3 class="pweekname">Type</h3>
+    <div class="mchips">${KINDS.map((k) => chip("m-kind", `data-kind="${k.key}"`, k.label, tags.kind === k.key)).join("")}</div>
+    <h3 class="pweekname">Goals</h3>
+    <div class="mchips">${goalKeys.map((k) => chip("m-goal", `data-goal="${esc(k)}"`, goalLabel(k), tags.goals.includes(k))).join("")}</div>
+    <form class="pform" data-form="m-goal" data-plan="${plan.id}">
+      <input class="pin psearch" name="goal" type="text" maxlength="30" autocomplete="off" enterkeyhint="done" placeholder="Other goal" aria-label="Other goal"${off}>
+    </form>
+    <p class="foot${M.tagNote === plan.id ? " formerr" : ""}"${M.tagNote === plan.id ? ' role="alert"' : ""}>${M.tagNote === plan.id ? `That's ${MAX_GOALS} already. Untick one first.` : `Pick up to ${MAX_GOALS}. Members find your plan by these.`}</p>`;
   return `
+    ${picker}
     <h3 class="pweekname">Share</h3>
     <ul class="card rows">
       <li><button type="button" class="row" data-act="m-share" data-plan="${plan.id}"${M.busy ? " disabled" : ""}>
@@ -120,8 +143,8 @@ export function planDeleted(plan) {
 /* ---------- Find plans ---------- */
 
 function listUrl() {
-  const q = searchTerm(M.q);
-  return `plans?select=${LIST}&listed=is.true&order=created_at.desc&limit=${LIST_MAX}${q ? `&title=ilike.${encodeURIComponent(`*${q}*`)}` : ""}`;
+  const f = searchFilter(M.q);
+  return `plans?select=${LIST}&listed=is.true&order=created_at.desc&limit=${LIST_MAX}${M.kind ? `&kind=eq.${M.kind}` : ""}${f ? `&${f}` : ""}`;
 }
 
 async function loadList() {
@@ -193,7 +216,7 @@ export function marketHtml() {
   const rows = (M.list || []).map((r) => `
     <li><button type="button" class="row" data-act="m-open" data-id="${r.id}">
       <span class="avatar sm">${avatarOf(r.author)}</span>
-      <span class="rtext"><b>${esc(r.title)}</b><small>${esc(r.summary)}${r.author ? ` · ${esc(r.author.name)}` : ""}</small></span>
+      <span class="rtext"><b>${esc(r.title)}</b><small>${esc([kindLabel(r.kind), ...r.goals.slice(0, 3).map(goalLabel)].join(" · "))}</small><small>${esc(r.summary)}${r.author ? ` · ${esc(r.author.name)}` : ""}</small></span>
       ${ctx.RIGHT}
     </button></li>`).join("");
   let body;
@@ -201,12 +224,13 @@ export function marketHtml() {
   else {
     body = `
       <form class="pform" data-form="m-search" role="search">
-        <input class="pin psearch" name="q" type="search" maxlength="40" autocomplete="off" enterkeyhint="search" placeholder="Search by name" aria-label="Search plans by name" value="${esc(M.q)}">
+        <input class="pin psearch" name="q" type="search" maxlength="40" autocomplete="off" enterkeyhint="search" placeholder="Search a goal, like muscle-up or marathon" aria-label="Search plans by goal" value="${esc(M.q)}">
       </form>
+      <div class="mchips" role="group" aria-label="Type">${[{ key: "", label: "All" }, ...KINDS].map((k) => `<button type="button" class="chip${M.kind === k.key ? " on" : ""}" data-act="m-fkind" data-kind="${k.key}" aria-pressed="${M.kind === k.key}">${esc(k.label)}</button>`).join("")}</div>
       ${M.error ? `<p class="gwarn" role="alert">${esc(M.error)}</p>` : ""}
       ${M.list == null ? (M.error ? "" : `<p class="empty">Loading…</p>`)
         : M.list.length ? `<ul class="card rows mlist">${rows}</ul>${M.list.length >= LIST_MAX ? `<p class="foot">Showing the newest ${LIST_MAX}. Search to find others.</p>` : ""}`
-        : `<p class="empty">${searchTerm(M.q) ? "No plan with that name." : "Nobody has shared a plan yet. Yours can be the first: open one of your plans and turn on In the marketplace."}</p>`}`;
+        : `<p class="empty">${searchTerm(M.q) || M.kind ? "No plans for that yet. Share yours!" : "Nobody has shared a plan yet. Yours can be the first: open one of your plans and turn on In the marketplace."}</p>`}`;
   }
   return `
     <section class="planpage market">
@@ -236,6 +260,7 @@ function planHtml() {
         <p class="eyebrow">${r.author ? `By ${esc(r.author.name)}` : "Shared plan"} · ${esc(timeAgo(r.updatedAt || r.at, Date.now()))}</p>
         <h2 class="title">${esc(r.title)}</h2>
         <p class="psum">${esc(r.summary)}</p>
+        <p class="plantag">${esc([kindLabel(r.kind), ...r.goals.map(goalLabel)].join(" · "))}</p>
       </header>
       ${M.error ? `<p class="gwarn" role="alert">${esc(M.error)}</p>` : ""}
       ${mine ? `<p class="gnote">This is the shared copy of your plan.</p>`
@@ -253,7 +278,25 @@ function planHtml() {
 
 /* ---------- typing and tapping ---------- */
 
+// His choice of type and goals, kept on the plan; a plan that is already shared is then out of date.
+function setTags(plan, change) {
+  const t = { kind: cleanKind(change.kind ?? plan.tags?.kind), goals: cleanGoals(change.goals ?? plan.tags?.goals) };
+  plans.patch(plan.id, { tags: t, stale: plan.pub ? true : null });
+}
+
 export function marketSubmit(form) {
+  if (form.dataset.form === "m-goal") {
+    const plan = plans.get(form.dataset.plan);
+    const text = String(new FormData(form).get("goal") || "");
+    if (!plan) return;
+    const have = plan.tags?.goals ?? [];
+    if (!text.trim()) return;
+    if (have.length >= MAX_GOALS) { M.tagNote = plan.id; ctx.render(); return; }
+    setTags(plan, { goals: [...have, bestGoal(text) ?? text] });
+    M.tagNote = "";
+    ctx.render();
+    return;
+  }
   if (form.dataset.form !== "m-search") return;
   M.q = String(new FormData(form).get("q") || "");
   M.list = null;
@@ -266,10 +309,32 @@ export async function marketClick(act, btn) {
     M.view = "list";
     M.list = null;
     M.q = "";
+    M.kind = "";
     M.error = "";
     ctx.goPlan();
     ctx.toTop();
     if (me()) loadList();
+  } else if (act === "m-fkind") {
+    M.kind = btn.dataset.kind || "";
+    M.list = null;
+    ctx.render();
+    loadList();
+  } else if (act === "m-tags") {
+    M.tagsOpen = M.tagsOpen === btn.dataset.plan ? "" : btn.dataset.plan;
+    M.tagNote = "";
+    ctx.render();
+  } else if (act === "m-kind" || act === "m-goal") {
+    const plan = plans.get(btn.dataset.plan);
+    if (!plan) return;
+    if (act === "m-kind") setTags(plan, { kind: btn.dataset.kind });
+    else {
+      const have = plan.tags?.goals ?? [];
+      const k = btn.dataset.goal;
+      const full = !have.includes(k) && have.length >= MAX_GOALS;
+      M.tagNote = full ? plan.id : "";
+      if (!full) setTags(plan, { goals: have.includes(k) ? have.filter((x) => x !== k) : [...have, k] });
+    }
+    ctx.render();
   } else if (act === "m-close") {
     closeMarket();
     ctx.render();

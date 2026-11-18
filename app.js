@@ -17,6 +17,7 @@ import {
 // The same file as a whole, only to read PAGES_V (see LOGIC above).
 import * as PAGES from "./planpages.js";
 import { initMarket, marketOpen, closeMarket, marketHtml, marketClick, marketSubmit } from "./market.js";
+import { initHome, homeHtml, homeClick } from "./home.js";
 import { AVATAR_PX, cropRect, cleanAvatar } from "./picture.js";
 import { activitySnapshot, skillSnapshot } from "./share-logic.js";
 import { cleanTier, progressSnapshot } from "./coach-logic.js";
@@ -55,7 +56,8 @@ const statusEl = document.getElementById("status");
 // this app.js: the service worker fetches each file on its own (seen 18 Nov on an index.html from
 // before the picture button). It saves the fresh copy in the background either way, so one reload,
 // a moment later, gets matching files. Once per session, so a broken copy can never loop.
-const oldPage = !meEl || !pagesEl?.querySelector('[data-page="groups"]');
+// A missing Home button is treated the same way (an index.html from before Home).
+const oldPage = !meEl || !pagesEl?.querySelector('[data-page="groups"]') || !pagesEl.querySelector('[data-page="home"]');
 // An older logic.js doesn't know about weights and would drop them from his logs on loading.
 const oldLogic = !(LOGIC.LOGIC_V >= 2);
 // An older planpages.js works, but without shared plans and assigned plans; a reload brings the new one.
@@ -81,9 +83,11 @@ let today = todayIso();
 // Tabs (Keli, 17 Nov): "today" shows only today's workout, "plan" this week's workouts,
 // "progress" the ladder and his numbers, "groups" his groups and what people share (groups.js;
 // the tab is there only once config.js points at a server). "profile" has no tab: his picture top
-// right opens it, like Apple Fitness, and Settings sit at its bottom as categories. Always opens on today.
-let page = "today";
-let before = "today"; // the page the profile was opened from, for its back button
+// right opens it, like Apple Fitness, and Settings sit at its bottom as categories. Always opens on Home
+// ("home" is the first tab: streak, this week, up next; falls back to today if index.html has no Home button).
+const homeTab = Boolean(pagesEl?.querySelector('[data-page="home"]'));
+let page = homeTab ? "home" : "today";
+let before = page; // the page the profile was opened from, for its back button
 let opened = null; // on the profile: the saved workout opened from his activities (its key)
 let setting = null; // on the profile: the settings category he opened ("profile", "appearance", "data")
 let profileY = 0; // where the profile was scrolled to, so ‹ Profile comes back to the same spot
@@ -273,6 +277,7 @@ function render() {
   else if (sharing()) main.innerHTML = shareHtml();
   // Find plans, or a shared plan opened from a post: over whatever tab he's on.
   else if (marketOpen()) main.innerHTML = marketHtml();
+  else if (page === "home" && homeTab) main.innerHTML = homeHtml();
   else if (page === "groups") main.innerHTML = groupsHtml();
   else if (page === "progress") main.innerHTML = progressHtml();
   else if (page === "profile") main.innerHTML = opened ? sessionHtml(shownIndex()) : setting ? settingHtml(setting) : profileHtml();
@@ -667,7 +672,7 @@ function shrinkPhoto(file) {
     img.src = url;
   });
 }
-const PAGE_NAMES = { today: "Today", plan: "Plan", progress: "Progress", groups: "Groups" };
+const PAGE_NAMES = { home: "Home", today: "Today", plan: "Plan", progress: "Progress", groups: "Groups" };
 
 function profileHtml() {
   const all = allTimeTotals(everySession(), state.logs);
@@ -934,6 +939,10 @@ root.addEventListener("click", (e) => {
     plansClick(act, btn);
     return;
   }
+  if (act.startsWith("h-")) {
+    homeClick(act, btn);
+    return;
+  }
   if (act.startsWith("m-")) {
     flush();
     marketClick(act, btn);
@@ -1119,6 +1128,22 @@ pagesEl.addEventListener("click", (e) => {
   if (page === "groups") enterGroups();
 });
 
+// A tap on a Home row: open that tab (Today shows the next workout).
+function goTo(p) {
+  if (p === "groups") { goGroups(); return; }
+  flush();
+  stopShare();
+  closePlanPage();
+  closeMarket();
+  page = p === "today" || p === "plan" ? p : "today";
+  viewing = null;
+  opened = null;
+  setting = null;
+  testing = null;
+  render();
+  toTop();
+}
+
 // What groups.js needs from here: the drawing helpers, his name and picture, and where he is.
 function goGroups(quiet = false) {
   page = "groups";
@@ -1152,6 +1177,18 @@ function goPlan() {
   render();
 }
 
+initHome({
+  esc, RIGHT, longDate: () => longDate(today), goTo,
+  data: () => ({ logs: state.logs, today }),
+  // The workout after the one he just finished; { done: true } once the plan has none left.
+  next: () => {
+    if (!plan()) return null;
+    const list = sessions();
+    const i = current();
+    if (!state.logs[list[i]?.key]?.done) return list[i] ?? null;
+    return list[i + 1] ?? { done: true };
+  },
+});
 initMarket({ myTier, esc, LEFT, RIGHT, armed, render, toTop, avatarHtml, goPlan, goGroups: () => goGroups() });
 
 initPlans({

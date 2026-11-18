@@ -45,6 +45,26 @@ export function cleanItem(raw) {
 
 // A whole plan. `fresh` gives every part a new id: for a copy, or a plan that came from someone else,
 // whose ids mean nothing here. Returns null when there's nothing plan-like in it.
+// What kind of training a plan is and what it is for (Keli, 18 Nov): the marketplace is searched by both.
+export const KINDS = [
+  { key: "calisthenics", label: "Calisthenics" }, { key: "weightlifting", label: "Weightlifting" },
+  { key: "powerlifting", label: "Powerlifting" }, { key: "bodybuilding", label: "Bodybuilding" },
+  { key: "crossfit", label: "CrossFit" }, { key: "running", label: "Running" },
+  { key: "mobility", label: "Mobility" }, { key: "other", label: "Other" },
+];
+export const MAX_GOALS = 8;
+export const cleanKind = (k) => (KINDS.some((x) => x.key === k) ? k : "other");
+// Lowercase, letters, numbers, spaces and hyphens only, 1 to 30 characters, no repeats, at most 8.
+export function cleanGoals(list) {
+  const out = [];
+  for (const g of Array.isArray(list) ? list : []) {
+    if (typeof g !== "string") continue;
+    const v = g.toLowerCase().replace(/[^a-z0-9 -]/g, " ").replace(/\s+/g, " ").trim().slice(0, 30).trim();
+    if (v && !out.includes(v) && out.length < MAX_GOALS) out.push(v);
+  }
+  return out;
+}
+
 export function cleanPlan(raw, { fresh = false, adopt = false, rand = Math.random } = {}) {
   if (!isObj(raw) || !Array.isArray(raw.weeks)) return null;
   const used = new Set();
@@ -88,6 +108,8 @@ export function cleanPlan(raw, { fresh = false, adopt = false, rand = Math.rando
     if (raw.listed === true) plan.listed = true;
     if (raw.stale === true) plan.stale = true;
   }
+  // His own choice of type and goals for the marketplace. Not given to a fresh copy.
+  if (!fresh && isObj(raw.tags)) plan.tags = { kind: cleanKind(raw.tags.kind), goals: cleanGoals(raw.tags.goals) };
   // A coach's plan saved on his phone: which assignment and which server plan it came from, when that
   // plan was last changed, and the coach's name. Never given to a fresh copy.
   if (!fresh && isObj(raw.asg)) {

@@ -263,6 +263,48 @@ begin
   exception when raise_exception then checks := checks + 1; end;
   delete from public.plans where author = a;
 
+  -- Plan type and goals (a is still signed in).
+  insert into public.plans (title, body, kind, goals) values ('Tagged', '{}', 'running', array['5k', 'sub-20 min']) returning id into pl;
+  assert (select kind from public.plans where id = pl) = 'running', 'a valid kind was not kept';
+  assert (select goals from public.plans where id = pl) = array['5k', 'sub-20 min'], 'valid goals were not kept';
+  update public.plans set kind = 'mobility', goals = array['splits'] where id = pl;
+  assert (select kind from public.plans where id = pl) = 'mobility', 'a kind change did not stick';
+  assert (select goals from public.plans where id = pl) = array['splits'], 'a goals change did not stick';
+  insert into public.plans (title, body) values ('Untagged', '{}') returning id into pl2;
+  assert (select kind from public.plans where id = pl2) = 'other' and (select goals from public.plans where id = pl2) = '{}', 'defaults are wrong';
+  checks := checks + 5;
+  begin insert into public.plans (title, body, kind) values ('x', '{}', 'yoga'); assert false, 'a bad kind was accepted';
+  exception when check_violation then checks := checks + 1; end;
+  begin update public.plans set kind = 'Running' where id = pl; assert false, 'a bad kind was accepted on update';
+  exception when check_violation then checks := checks + 1; end;
+  begin insert into public.plans (title, body, goals) values ('x', '{}', array['a','b','c','d','e','f','g','h','i']); assert false, '9 goals were accepted';
+  exception when check_violation then checks := checks + 1; end;
+  insert into public.plans (title, body, goals) values ('eight', '{}', array['a','b','c','d','e','f','g','h']);
+  checks := checks + 1;
+  begin insert into public.plans (title, body, goals) values ('x', '{}', array['Planche']); assert false, 'an uppercase goal was accepted';
+  exception when check_violation then checks := checks + 1; end;
+  begin insert into public.plans (title, body, goals) values ('x', '{}', array[repeat('a', 31)]); assert false, 'a 31-char goal was accepted';
+  exception when check_violation then checks := checks + 1; end;
+  begin update public.plans set goals = array['']  where id = pl; assert false, 'an empty goal was accepted';
+  exception when check_violation then checks := checks + 1; end;
+  begin update public.plans set goals = array['a_b'] where id = pl; assert false, 'a goal with an underscore was accepted';
+  exception when check_violation then checks := checks + 1; end;
+  begin update public.plans set goals = array['ok', null] where id = pl; assert false, 'a null goal was accepted';
+  exception when check_violation then checks := checks + 1; end;
+  insert into public.plans (title, body, goals) values ('thirty', '{}', array[repeat('a', 30)]);
+  checks := checks + 1;
+  delete from public.plans where author = a;
+  -- Signed out: still nothing.
+  reset role;
+  perform set_config('role', 'anon', true);
+  begin perform 1 from public.plans; assert false, 'signed out could read plans';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin insert into public.plans (title, body, kind) values ('x', '{}', 'running'); assert false, 'signed out could add a tagged plan';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  reset role;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', a, 'role', 'authenticated')::text, true);
+
   -- c, outside the group: still can't see it or b.
   perform set_config('request.jwt.claims', json_build_object('sub', c, 'role', 'authenticated')::text, true);
   select count(*) into n from public.posts where author in (a, b, c, d); assert n = 1, 'c sees ' || n || ' posts, should see 1';

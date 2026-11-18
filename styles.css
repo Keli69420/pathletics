@@ -579,3 +579,13 @@ button.gname { background: none; border: 0; padding: 0; color: inherit; font: in
 .mset .gact + .gact { margin-left: 4px; }
 .mset .gact:first-of-type { margin-left: auto; }
 .gleave { margin-top: 14px; text-align: center; }
+
+/* ---------- Home ---------- */
+
+.home .big svg { align-self: center; margin-right: 6px; color: var(--hue-ink); }
+.home .clabel .num { font-size: 15px; font-weight: 700; color: var(--ink); }
+
+/* Marketplace type and goal chips (18 Nov): a row that wraps. */
+.mchips { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 14px; }
+.mchips .chip:disabled { opacity: .5; }
+.mchips + .pform { margin-top: -4px; }

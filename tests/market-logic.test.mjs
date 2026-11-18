@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planUpload, uploadError, cleanShared, sharedPlan, searchTerm, BODY_MAX } from "../market-logic.js";
+import { planUpload, uploadError, cleanShared, sharedPlan, searchTerm, BODY_MAX, KINDS, GOALS, cleanKind, cleanGoals, goalsFromText, searchFilter, bestGoal } from "../market-logic.js";
 import { newPlan, addItem, addDay, setItemField, cleanPlan, cleanPlans, copyPlan, toProgramPlan, sessionsOfAny, LIMITS } from "../plans.js";
 import { cleanPost, refusal } from "../share-logic.js";
 
@@ -24,6 +24,8 @@ test("a plan goes up with what's needed to use it, and nothing from this phone",
   assert.deepEqual(row, {
     title: "Gym basics",
     summary: "1 week · 1 workout",
+    kind: "other",
+    goals: [],
     body: { weeks: [{ id: p.weeks[0].id, title: "Week 1", days: [{ id: p.weeks[0].days[0].id, title: "Workout 1", items: [{ name: "Squat", sets: 3, amount: 8, unit: "reps", note: "deep" }] }] }] },
   });
   const text = JSON.stringify(row);
@@ -65,7 +67,7 @@ test("an empty plan or a huge one doesn't go up, and says why", () => {
 test("a marketplace row is read field by field", () => {
   const r = cleanShared({ id: ID, title: "  Push\u0007Pull  ", summary: 5, listed: true, created_at: "2026-11-18T10:00:00Z", updated_at: "nope",
     author: { id: ID2, name: " Ann " }, body: { weeks: [] }, sneaky: "<script>" });
-  assert.deepEqual(r, { id: ID, title: "Push Pull", summary: "", listed: true, at: Date.parse("2026-11-18T10:00:00Z"), updatedAt: 0, author: { id: ID2, name: "Ann" } });
+  assert.deepEqual(r, { id: ID, title: "Push Pull", summary: "", listed: true, kind: "other", goals: [], at: Date.parse("2026-11-18T10:00:00Z"), updatedAt: 0, author: { id: ID2, name: "Ann" } });
   assert.equal(cleanShared({ id: "x" }), null);
   assert.equal(cleanShared(null), null);
   assert.equal(cleanShared({ id: ID, author: null }).author, null);
@@ -119,4 +121,82 @@ test("a plan in a post: needs its plan, and reads like the other posts", () => {
   assert.equal(cleanPost({ ...raw, kind: "activity" }).planId, null);
   assert.match(refusal({ message: "too many plans" }), /as many plans as your account allows/);
   assert.match(refusal({ message: "too many plans today" }), /tomorrow/);
+});
+
+test("kinds and goals: the lists are well formed", () => {
+  assert.equal(KINDS.length, 8);
+  assert.equal(KINDS.at(-1).key, "other");
+  for (const g of GOALS) assert.match(g.key, /^[a-z0-9 -]{1,30}$/, g.key);
+  assert.equal(new Set(GOALS.map((g) => g.key)).size, GOALS.length);
+});
+
+test("cleanKind falls back to other; cleanGoals tidies, dedupes and caps", () => {
+  assert.equal(cleanKind("running"), "running");
+  for (const bad of ["Running", "", null, 5, "yoga"]) assert.equal(cleanKind(bad), "other");
+  assert.deepEqual(cleanGoals([" Muscle-Up ", "muscle-up", "Run 5K!", "", 4, null, "a".repeat(40)]), ["muscle-up", "run 5k", "a".repeat(30)]);
+  assert.equal(cleanGoals(Array.from({ length: 12 }, (_, i) => `goal ${i}`)).length, 8);
+  assert.deepEqual(cleanGoals("nope"), []);
+});
+
+test("goalsFromText finds goals by name or alias and keeps the other words", () => {
+  assert.deepEqual(goalsFromText("I want to do a muscle up"), { goals: ["muscle-up"], words: [] });
+  assert.deepEqual(goalsFromText("MuscleUp").goals, ["muscle-up"]);
+  assert.deepEqual(goalsFromText("weight loss with kettlebell"), { goals: ["lose fat"], words: ["kettlebell"] });
+  assert.ok(goalsFromText("bench press").goals.includes("bigger bench"));
+  assert.ok(goalsFromText("hypertrophy").goals.includes("build muscle"));
+  assert.ok(goalsFromText("5 k for beginners").goals.includes("run 5k"));
+  assert.ok(goalsFromText("5 k for beginners").goals.includes("beginner"));
+  assert.ok(goalsFromText("Pull ups").goals.includes("more pull-ups"));
+  assert.ok(goalsFromText("chin-up").goals.includes("first pull-up"));
+  assert.ok(goalsFromText("marathon").goals.includes("marathon"));
+  assert.ok(!goalsFromText("marathon").goals.includes("run 5k"));
+  assert.deepEqual(goalsFromText("I want to get the"), { goals: [], words: [] });
+  assert.deepEqual(goalsFromText("  "), { goals: [], words: [] });
+});
+
+test("searchFilter builds an encoded or= for goals and words, or nothing", () => {
+  assert.equal(searchFilter(""), "");
+  assert.equal(searchFilter("a to the"), "");
+  const f = searchFilter("muscle-up kettlebell");
+  assert.ok(f.startsWith("or=("));
+  assert.equal(decodeURIComponent(f.slice(3)), '(goals.ov.{"muscle-up","kettlebell"},title.ilike.*kettlebell*,summary.ilike.*kettlebell*)');
+  assert.ok(!/[ ",{}]/.test(f));
+});
+
+test("review fixes: longest wording wins, dotted aliases, other alphabets, running", () => {
+  assert.deepEqual(goalsFromText("half marathon").goals, ["half marathon"]);
+  assert.deepEqual(goalsFromText("13.1 plan").goals, ["half marathon"]);
+  assert.ok(searchFilter("26.2").includes(encodeURIComponent('"marathon"')));
+  assert.ok(goalsFromText("pull up").goals.includes("first pull-up") && goalsFromText("pull up").goals.includes("more pull-ups"));
+  assert.equal(bestGoal("half marathon"), "half marathon");
+  assert.equal(bestGoal("kettlebell"), null);
+  assert.equal(decodeURIComponent(searchFilter("Жим").slice(3)), '(title.ilike."*Жим*")');
+  assert.ok(searchFilter("running").includes("running"));
+  assert.equal(searchFilter("a to the"), "");
+});
+
+test("planUpload sends the type and goals: given, else the plan's own, else other", () => {
+  const p = sample();
+  assert.deepEqual([planUpload(p).row.kind, planUpload(p).row.goals], ["other", []]);
+  p.tags = { kind: "running", goals: ["marathon"] };
+  assert.deepEqual([planUpload(p).row.kind, planUpload(p).row.goals], ["running", ["marathon"]]);
+  const r = planUpload(p, { kind: "bogus", goals: ["Muscle-Up", "x!"] }).row;
+  assert.deepEqual([r.kind, r.goals], ["other", ["muscle-up", "x"]]);
+});
+
+test("cleanShared returns a clean type and goals", () => {
+  const raw = { id: ID, title: "T", created_at: "2026-11-01T00:00:00Z", kind: "crossfit", goals: ["marathon", "BAD!", 3] };
+  const r = cleanShared(raw);
+  assert.equal(r.kind, "crossfit");
+  assert.deepEqual(r.goals, ["marathon", "bad"]);
+  const old = cleanShared({ id: ID, title: "T" });
+  assert.deepEqual([old.kind, old.goals], ["other", []]);
+});
+
+test("a plan keeps its tags on his phone, but a copy starts without them", () => {
+  const p = sample();
+  p.tags = { kind: "Nope", goals: ["Planche", "planche"] };
+  assert.deepEqual(cleanPlan(p).tags, { kind: "other", goals: ["planche"] });
+  assert.equal(cleanPlan(p, { fresh: true }).tags, undefined);
+  assert.equal(cleanPlan(sample()).tags, undefined);
 });
