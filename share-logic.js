@@ -164,5 +164,12 @@ export function refusal(body) {
     "too many plans today": "You've shared a lot of plans today. Try again tomorrow.",
     "group name": `Give the group a name, up to ${NAME_MAX} characters.`,
     "not the owner": "Only the group's owner can do that.",
+    "group full": "That group is full.",
+    "no such group": "That group isn't open to everyone any more. Ask for an invite code.",
+    "already a member": "You're already in that group.",
+    "cannot join that group": "You can't join this group. Ask an admin for an invite code.",
+    "following too many people": "You follow as many people as an account can (1000).",
+    "too many new follows today": "You've followed a lot of people today. Try again tomorrow.",
+    "cannot follow that person": "You can't follow this account.",
   }[m] || "";
 }

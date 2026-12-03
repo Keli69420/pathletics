@@ -589,3 +589,13 @@ button.gname { background: none; border: 0; padding: 0; color: inherit; font: in
 .mchips { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 14px; }
 .mchips .chip:disabled { opacity: .5; }
 .mchips + .pform { margin-top: -4px; }
+
+/* Search and follow */
+.gname { text-align: left; }
+.actmeta b button.gname { font-weight: 600; font-size: 15px; }
+.ghostbtn.armed { color: var(--bad); font-weight: 700; }
+.fperson { display: flex; align-items: center; gap: 14px; }
+.fperson .avatar { width: 64px; height: 64px; font-size: 28px; }
+.fperson .rtext b { font-size: 20px; }
+.fwide { width: 100%; margin-top: 12px; }
+.follow .mrow .gicon { flex: none; }

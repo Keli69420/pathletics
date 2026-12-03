@@ -970,4 +970,411 @@ begin
   perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
 end $$;
 
+-- ── Follow: public profiles, follows, search, public groups ────────────────────────────────────
+
+do $$
+declare
+  f1 constant uuid := '7e570000-0000-4000-8000-000000000f01'; -- the searcher
+  f2 constant uuid := '7e570000-0000-4000-8000-000000000f02'; -- public; owns the groups
+  f3 constant uuid := '7e570000-0000-4000-8000-000000000f03'; -- private
+  f4 constant uuid := '7e570000-0000-4000-8000-000000000f04'; -- a name with a percent sign
+  f5 constant uuid := '7e570000-0000-4000-8000-000000000f05'; -- a name with an underscore; an admin
+  f6 constant uuid := '7e570000-0000-4000-8000-000000000f06'; -- a plain member, and a stranger
+  f7 constant uuid := '7e570000-0000-4000-8000-000000000f07'; -- follows 200 people in a day
+  f8 constant uuid := '7e570000-0000-4000-8000-000000000f08'; -- an account with no profile
+  gpub uuid; -- public friends group (f2 owner, f5 admin, f6 member)
+  gpriv uuid; -- private group of f2
+  gfull uuid; -- public friends group with 10 people
+  n int;
+  k text;
+  r record;
+  checks int := 0;
+begin
+  insert into auth.users (id, email, aud, role)
+  select u, 'f' || right(u::text, 2) || '@test.invalid', 'authenticated', 'authenticated'
+  from unnest(array[f1, f2, f3, f4, f5, f6, f7, f8]) u;
+  insert into auth.users (id, email, aud, role)
+  select ('7e570000-0000-4000-8000-0000000' || lpad(i::text, 5, '0'))::uuid, 'ff' || i || '@test.invalid', 'authenticated', 'authenticated'
+  from generate_series(10000, 10208) i;
+  insert into public.profiles (id, name) values (f1, 'Zqf Fay'), (f2, 'Zqg Gus'), (f4, 'Zq%d Pct'),
+    (f5, 'Zq_e Und'), (f6, 'Zqxe Xen'), (f7, 'Zqi Ivy');
+  insert into public.profiles (id, name, private) values (f3, 'Zqh Hal', true);
+  insert into public.profiles (id, name)
+  select ('7e570000-0000-4000-8000-0000000' || lpad(i::text, 5, '0'))::uuid, 'Filler ' || i
+  from generate_series(10000, 10208) i;
+  insert into public.groups (name) values ('Zqgrp pub') returning id into gpub;
+  insert into public.groups (name) values ('Zqgrp priv') returning id into gpriv;
+  insert into public.groups (name) values ('Zqgrp full') returning id into gfull;
+  update public.groups set public = true where id in (gpub, gfull);
+  insert into public.group_members (group_id, user_id, role) values
+    (gpub, f2, 'owner'), (gpub, f5, 'admin'), (gpub, f6, 'member'), (gpriv, f2, 'owner'), (gfull, f2, 'owner');
+  insert into public.group_members (group_id, user_id)
+  select gfull, ('7e570000-0000-4000-8000-0000000' || lpad(i::text, 5, '0'))::uuid from generate_series(10000, 10008) i;
+  assert (select count(*) from public.group_members where group_id = gfull) = 10, 'the full group is not full';
+  assert not (select public from public.groups where id = gpriv), 'a new group did not start private';
+  assert not (select private from public.profiles where id = f2), 'a new profile did not start public';
+  checks := checks + 3;
+
+  -- Signed out: nothing.
+  perform set_config('role', 'anon', true);
+  begin perform public.follow(f2); assert false, 'signed out could follow';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform public.search_people('Zq'); assert false, 'signed out could search people';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform public.search_groups('Zq'); assert false, 'signed out could search groups';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform 1 from public.follows; assert false, 'signed out could read follows';
+  exception when insufficient_privilege then checks := checks + 1; end;
+
+  -- No profile: nothing.
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f8, 'role', 'authenticated')::text, true);
+  begin perform public.follow(f2); assert false, 'no profile, but followed';
+  exception when others then assert sqlerrm = 'no profile', 'wrong refusal without a profile: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.search_people('Zq'); assert false, 'no profile, but searched';
+  exception when others then assert sqlerrm = 'no profile', 'wrong refusal without a profile: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.join_public_group(gpub); assert false, 'no profile, but joined';
+  exception when others then assert sqlerrm = 'no profile', 'wrong refusal without a profile: ' || sqlerrm; checks := checks + 1; end;
+
+  -- f1: a fresh user can't read a stranger's row from the profiles table, public or private.
+  -- The public one comes through person() only.
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  assert not private.can_see_profile(f2), 'a public stranger was readable';
+  assert not private.can_see_profile(f3), 'a private stranger was visible';
+  assert not exists (select 1 from public.profiles where id = f2), 'a stranger''s row came through a plain select on profiles';
+  assert not exists (select 1 from public.profiles where id = f3), 'a private stranger is in the profiles list';
+  assert (select count(*) from public.profiles where id::text like '7e570000-0000-4000-8000-000000000f%') = 1, 'f1 reads more than himself';
+  assert private.can_see_profile(f1), 'could not see myself';
+  -- person(): a public stranger yes, a private stranger no, a missing one no.
+  select * into r from public.person(f2);
+  assert r.id = f2 and r.name = 'Zqg Gus' and r.followers = 0 and r.following = 0 and not r.i_follow, 'wrong person row for a public stranger';
+  assert not exists (select 1 from public.person(f3)), 'person() showed a private stranger';
+  assert not exists (select 1 from public.person('7e570000-0000-4000-8000-000000000fff')), 'person() showed a missing user';
+  assert not exists (select 1 from public.person(null)), 'person() showed null';
+  select * into r from public.person(f1);
+  assert r.id = f1, 'person() did not show me';
+  -- avatars(): the same visibility.
+  assert (select array_agg(id order by id) from public.avatars(array[f2, f3, f4])) = array[f2, f4], 'avatars showed the wrong people';
+  assert (select count(*) from public.avatars(null)) = 0, 'avatars(null) gave rows';
+  assert (select count(*) from public.avatars('{}')) = 0, 'avatars({}) gave rows';
+  begin perform public.avatars((select array_agg(f2) from generate_series(1, 101))); assert false, 'avatars took 101 ids';
+  exception when others then assert sqlerrm = 'too many people', 'wrong refusal for 101 ids: ' || sqlerrm; checks := checks + 1; end;
+  assert (select count(*) from public.avatars((select array_agg(f2) from generate_series(1, 100)))) = 1, 'avatars refused 100 ids';
+  checks := checks + 14;
+
+  -- Follow.
+  perform public.follow(f2);
+  perform public.follow(f2); -- twice is fine
+  assert (select count(*) from public.follows where follower = f1 and followee = f2) = 1, 'the follow was not made once';
+  checks := checks + 1;
+  begin perform public.follow(f3); assert false, 'followed a private profile';
+  exception when others then assert sqlerrm = 'cannot follow that person', 'wrong refusal for a private profile: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.follow(f1); assert false, 'followed myself';
+  exception when others then assert sqlerrm = 'cannot follow that person', 'wrong refusal for myself: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.follow('7e570000-0000-4000-8000-000000000fff'); assert false, 'followed a missing user';
+  exception when others then assert sqlerrm = 'cannot follow that person', 'wrong refusal for a missing user: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.follow(null); assert false, 'followed null';
+  exception when others then assert sqlerrm = 'cannot follow that person', 'wrong refusal for null: ' || sqlerrm; checks := checks + 1; end;
+  begin insert into public.follows (follower, followee) values (f1, f4); assert false, 'inserted a follow directly';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin delete from public.follows where follower = f1; assert false, 'deleted a follow directly';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin update public.follows set followee = f4 where follower = f1; assert false, 'updated a follow directly';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  -- Counts.
+  perform set_config('request.jwt.claims', json_build_object('sub', f4, 'role', 'authenticated')::text, true);
+  perform public.follow(f2);
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  select * into r from public.person(f2);
+  assert r.followers = 2 and r.following = 0 and r.i_follow, 'wrong counts for f2: ' || r::text;
+  select * into r from public.person(f1);
+  assert r.followers = 0 and r.following = 1 and not r.i_follow, 'wrong counts for me: ' || r::text;
+  assert (select count(*) from public.profiles where id = f2) = 1, 'a followee can not be read from profiles';
+  checks := checks + 3;
+
+  -- Who sees which follows rows.
+  assert (select count(*) from public.follows) = 1, 'f1 should see only his own follow';
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  assert (select count(*) from public.follows) = 2, 'f2 should see both follows of him';
+  perform set_config('request.jwt.claims', json_build_object('sub', f6, 'role', 'authenticated')::text, true);
+  assert (select count(*) from public.follows) = 0, 'a third user saw someone else''s follows';
+  assert not exists (select 1 from public.follows where followee = f2), 'a third user saw follows of f2';
+  checks := checks + 3;
+  -- A follow shows a private profile to the one linked (f3 follows nobody, so link it by hand).
+  reset role;
+  insert into public.follows (follower, followee) values (f3, f1);
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  assert private.can_see_profile(f3), 'a private follower was hidden from the one he follows';
+  perform set_config('request.jwt.claims', json_build_object('sub', f3, 'role', 'authenticated')::text, true);
+  assert private.can_see_profile(f1), 'a private user could not see the one he follows';
+  reset role;
+  delete from public.follows where follower = f3;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  assert not private.can_see_profile(f3), 'a private profile stayed visible after the link went';
+  checks := checks + 3;
+
+  -- Unfollow and remove_follower.
+  perform public.unfollow(f2);
+  assert not exists (select 1 from public.follows where follower = f1), 'unfollow did nothing';
+  perform public.unfollow(f2); -- twice is fine
+  perform public.follow(f2);
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  perform public.remove_follower(f1);
+  assert not exists (select 1 from public.follows where follower = f1 and followee = f2), 'remove_follower did nothing';
+  assert exists (select 1 from public.follows where follower = f4 and followee = f2), 'remove_follower removed the wrong one';
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  begin perform public.follow(f2); assert false, 'a removed follower followed again';
+  exception when others then assert sqlerrm = 'cannot follow that person', 'wrong refusal for a blocked follower: ' || sqlerrm; checks := checks + 1; end;
+  assert not exists (select 1 from public.follows where follower = f1 and followee = f2), 'a blocked follow got in';
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  begin perform 1 from private.follow_blocks; assert false, 'read the blocks';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  -- f2 can still follow f1: the block runs one way only.
+  perform public.follow(f1);
+  perform public.unfollow(f1);
+  checks := checks + 3;
+  -- You can't remove someone's follow of a third person, or follows in the other direction.
+  perform set_config('request.jwt.claims', json_build_object('sub', f6, 'role', 'authenticated')::text, true);
+  perform public.remove_follower(f4);
+  perform public.unfollow(f4);
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  assert (select count(*) from public.follows where follower = f4 and followee = f2) = 1, 'a stranger removed a follow';
+  perform public.unfollow(f4); -- f2 does not follow f4, so f4 -> f2 stays
+  assert (select count(*) from public.follows where follower = f4 and followee = f2) = 1, 'unfollow removed a follower';
+  checks := checks + 2;
+
+  -- Going private: followers stay, nobody new can follow, and search hides you.
+  update public.profiles set private = true where id = f2;
+  get diagnostics n = row_count; assert n = 1, 'could not go private';
+  update public.profiles set private = true where id = f6;
+  get diagnostics n = row_count; assert n = 0, 'changed someone else''s private switch';
+  begin update public.profiles set tier = 'coach' where id = f2; assert false, 'set own tier';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  assert (select count(*) from public.follows where followee = f2) = 1, 'followers went when going private';
+  perform set_config('request.jwt.claims', json_build_object('sub', f6, 'role', 'authenticated')::text, true);
+  begin perform public.follow(f2); assert false, 'followed someone who went private';
+  exception when others then assert sqlerrm = 'cannot follow that person', 'wrong refusal after going private: ' || sqlerrm; checks := checks + 1; end;
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  assert not private.can_see_profile(f2), 'a stranger could see a profile after it went private';
+  assert not exists (select 1 from public.person(f2)), 'person() showed a profile that went private';
+  assert not exists (select 1 from public.avatars(array[f2])), 'avatars showed a profile that went private';
+  perform set_config('request.jwt.claims', json_build_object('sub', f4, 'role', 'authenticated')::text, true);
+  assert private.can_see_profile(f2), 'a follower lost sight of a private profile';
+  assert (select followers from public.person(f2)) = 1, 'a follower could not read the counts';
+  assert exists (select 1 from public.avatars(array[f2])), 'a follower lost the avatar of a private profile';
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  update public.profiles set private = false where id = f2;
+  checks := checks + 7;
+
+  -- Searching for people.
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  assert (select count(*) from public.search_people('Zq')) = 5, 'search found the wrong people: ' || (select string_agg(name, ', ') from public.search_people('Zq'));
+  assert not exists (select 1 from public.search_people('Zq') where id = f3), 'search showed a private profile';
+  assert not exists (select 1 from public.search_people('Zq') where id = f1), 'search showed me';
+  assert (select array_agg(name order by name) from public.search_people('zq')) = (select array_agg(name order by name) from public.search_people('Zq')),
+    'search was case sensitive';
+  assert (select array_agg(name) from public.search_people('Zq')) = (select array_agg(name order by name) from public.search_people('Zq')),
+    'search was not in name order';
+  assert (select count(*) from public.search_people(' Zq ')) = 5, 'search did not trim';
+  checks := checks + 6;
+  assert (select count(*) from public.search_people('Z')) = 0, 'a 1-character search found people';
+  assert (select count(*) from public.search_people('')) = 0, 'an empty search found people';
+  assert (select count(*) from public.search_people(null)) = 0, 'a null search found people';
+  assert (select count(*) from public.search_people('   ')) = 0, 'a blank search found people';
+  assert (select count(*) from public.search_people('%%')) = 0, 'a % search matched everything';
+  assert (select count(*) from public.search_people('__')) = 0, 'a _ search matched everything';
+  assert (select count(*) from public.search_people('\\')) = 0, 'a backslash search matched everything';
+  assert (select array_agg(id) from public.search_people('q%d')) = array[f4], 'the % was not literal';
+  assert (select array_agg(id) from public.search_people('q_e')) = array[f5], 'the _ was not literal';
+  assert (select count(*) from public.search_people(repeat('Z', 100))) = 0, 'a long search found people';
+  checks := checks + 10;
+  -- Following shows in the results.
+  perform public.follow(f6);
+  assert (select following from public.search_people('Zqxe')), 'search did not show that I follow f6';
+  assert not (select following from public.search_people('Zqg')), 'search showed I follow f2';
+  checks := checks + 2;
+
+  -- Searching for groups: only public ones.
+  assert (select count(*) from public.search_groups('Zqgrp')) = 2, 'group search found the wrong groups';
+  assert not exists (select 1 from public.search_groups('Zqgrp') where id = gpriv), 'group search showed a private group';
+  select * into r from public.search_groups('Zqgrp pub');
+  assert r.id = gpub and r.members = 3 and r.kind = 'friends' and not r.joined, 'wrong group row: ' || r::text;
+  assert not exists (select 1 from public.search_groups('priv')), 'a private group was found by name';
+  assert not exists (select 1 from public.search_groups('') where id = gpriv), 'the popular list showed a private group';
+  assert not exists (select 1 from public.search_groups('Z') where id = gpriv), 'a 1-letter list showed a private group';
+  assert (select count(*) from public.search_groups('')) <= 20, 'the popular list is longer than 20';
+  assert (select array_agg(members) from public.search_groups('')) = (select array_agg(members order by members desc) from public.search_groups('')),
+    'the popular list is not ordered by members';
+  assert (select array_agg(id) from public.search_groups('Zqgrp full')) = array[gfull], 'a name search missed the full group';
+  assert (select count(*) from public.search_groups('%%')) = 0, 'a % group search matched everything';
+  assert (select count(*) from public.search_groups('__')) = 0, 'a _ group search matched everything';
+  checks := checks + 11;
+
+  -- The feed of the people you follow: their posts to everyone, newest first, nothing else.
+  reset role;
+  insert into public.posts (author, kind, audience, group_id, snapshot, created_at) values
+    (f2, 'activity', 'everyone', null, '{"n":1}', now() - interval '2 hours'),
+    (f2, 'activity', 'everyone', null, '{"n":2}', now() - interval '1 hour'),
+    (f2, 'activity', 'group', gpub, '{"n":3}', now()),
+    (f5, 'activity', 'everyone', null, '{"n":4}', now());
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f4, 'role', 'authenticated')::text, true);
+  assert (select count(*) from public.following_feed()) = 2, 'the feed has the wrong posts';
+  assert (select array_agg(snapshot ->> 'n' order by created_at desc) from public.following_feed()) = array['2', '1'], 'the feed is not newest first';
+  assert not exists (select 1 from public.following_feed() where author = f5), 'the feed showed someone he does not follow';
+  assert not exists (select 1 from public.following_feed() where audience = 'group'), 'the feed showed a group post';
+  perform set_config('request.jwt.claims', json_build_object('sub', f6, 'role', 'authenticated')::text, true);
+  assert not exists (select 1 from public.following_feed() where author = f2), 'the feed showed an author f6 does not follow';
+  perform set_config('request.jwt.claims', json_build_object('sub', f8, 'role', 'authenticated')::text, true);
+  assert (select count(*) from public.following_feed()) = 0, 'a user without a profile got a feed';
+  perform set_config('role', 'anon', true);
+  begin perform 1 from public.following_feed(); assert false, 'signed out read the feed';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  perform set_config('role', 'authenticated', true);
+  checks := checks + 6;
+
+  -- Who may switch a group public.
+  perform set_config('request.jwt.claims', json_build_object('sub', f6, 'role', 'authenticated')::text, true);
+  begin perform public.set_group_public(gpub, false); assert false, 'a plain member changed the switch';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin update public.groups set public = false where id = gpub; assert false, 'a member set public directly';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  begin perform public.set_group_public(gpriv, true); assert false, 'a non-member changed the switch';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform public.set_group_public('7e570000-0000-4000-8000-000000000fff', true); assert false, 'a missing group changed';
+  exception when others then assert sqlerrm = 'no such group', 'wrong refusal for a missing group: ' || sqlerrm; checks := checks + 1; end;
+  perform set_config('request.jwt.claims', json_build_object('sub', f5, 'role', 'authenticated')::text, true);
+  begin perform public.set_group_public(gpub, false); assert false, 'an admin changed the switch';
+  exception when others then assert sqlerrm = 'not the owner', 'wrong refusal for an admin: ' || sqlerrm; checks := checks + 1; end;
+  assert (select public from public.groups where id = gpub), 'the admin changed the group';
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  perform public.set_group_public(gpub, false);
+  assert not (select public from public.groups where id = gpub), 'the owner could not make the group private';
+  perform public.set_group_public(gpub, true);
+  perform public.set_group_public(gpriv, true);
+  assert (select public from public.groups where id = gpriv), 'the owner could not make the group public';
+  assert exists (select 1 from public.search_groups('Zqgrp priv') where id = gpriv), 'a group made public was not found';
+  perform public.set_group_public(gpriv, false);
+  assert not (select public from public.groups where id = gpriv), 'the owner could not make the group private';
+  perform public.set_group_public(gpriv, null);
+  assert not (select public from public.groups where id = gpriv), 'null did not mean private';
+  checks := checks + 6;
+
+  -- Joining a public group.
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  begin perform public.join_public_group(gpriv); assert false, 'joined a private group';
+  exception when others then assert sqlerrm = 'no such group', 'wrong refusal for a private group: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.join_public_group('7e570000-0000-4000-8000-000000000fff'); assert false, 'joined a missing group';
+  exception when others then assert sqlerrm = 'no such group', 'wrong refusal for a missing group: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.join_public_group(gfull); assert false, 'joined a full group';
+  exception when others then assert sqlerrm = 'group full', 'wrong refusal for a full group: ' || sqlerrm; checks := checks + 1; end;
+  assert not exists (select 1 from public.group_members where group_id in (gpriv, gfull) and user_id = f1), 'a refused join left a membership';
+  assert public.join_public_group(gpub) = gpub, 'joining did not return the group';
+  assert (select role from public.group_members where group_id = gpub and user_id = f1) = 'member', 'joined with the wrong role';
+  assert not (select share_progress from public.my_progress_sharing() where group_id = gpub), 'joined sharing progress';
+  assert (select joined from public.search_groups('Zqgrp pub')), 'search did not show I joined';
+  begin perform public.join_public_group(gpub); assert false, 'joined twice';
+  exception when others then assert sqlerrm = 'already a member', 'wrong refusal for joining twice: ' || sqlerrm; checks := checks + 1; end;
+  begin insert into public.group_members (group_id, user_id) values (gpriv, f1); assert false, 'inserted a membership directly';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  checks := checks + 4;
+  -- Leaving is not a ban: f1 leaves and joins again.
+  delete from public.group_members where group_id = gpub and user_id = f1;
+  get diagnostics n = row_count; assert n = 1, 'f1 could not leave';
+  assert public.join_public_group(gpub) = gpub, 'could not rejoin after leaving';
+  checks := checks + 2;
+  -- Removed by the owner: the public door stays shut, an invite code still works.
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  delete from public.group_members where group_id = gpub and user_id = f6;
+  get diagnostics n = row_count; assert n = 1, 'the owner could not remove f6';
+  k := public.group_invite(gpub);
+  perform set_config('request.jwt.claims', json_build_object('sub', f6, 'role', 'authenticated')::text, true);
+  begin perform public.join_public_group(gpub); assert false, 'a removed member joined publicly';
+  exception when others then assert sqlerrm = 'cannot join that group', 'wrong refusal for a ban: ' || sqlerrm; checks := checks + 1; end;
+  assert not exists (select 1 from public.search_groups('Zqgrp pub') where joined), 'a banned member shows as joined';
+  assert (public.join_with_code(k) ->> 'group')::uuid = gpub, 'an invite code did not work for a removed member';
+  assert exists (select 1 from public.search_groups('Zqgrp pub') where joined), 'the code join did not make him a member';
+  begin perform 1 from private.group_bans; assert false, 'read the bans';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  checks := checks + 4;
+  -- The owner leaves: the group changes hands and goes back to private.
+  assert (select public from public.groups where id = gpub), 'the group was not public before the hand-over';
+  perform set_config('request.jwt.claims', json_build_object('sub', f2, 'role', 'authenticated')::text, true);
+  delete from public.group_members where group_id = gpub and user_id = f2;
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  assert not exists (select 1 from public.search_groups('Zqgrp pub')), 'a group that changed owner stayed public';
+  perform set_config('request.jwt.claims', json_build_object('sub', f5, 'role', 'authenticated')::text, true);
+  assert (select count(*) from public.group_members where group_id = gpub and role = 'owner' and user_id = f5) = 1, 'the admin did not take over';
+  assert not (select public from public.groups where id = gpub), 'the new owner got a public group';
+  perform public.set_group_public(gpub, true);
+  assert (select public from public.groups where id = gpub), 'the new owner could not make the group public';
+  checks := checks + 4;
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+
+  -- A coaching group holds 50, not 10.
+  reset role;
+  update public.groups set kind = 'coaching' where id = gfull;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f1, 'role', 'authenticated')::text, true);
+  assert public.join_public_group(gfull) = gfull, 'a coaching group with 10 people refused a member';
+  checks := checks + 1;
+  reset role;
+  insert into public.group_members (group_id, user_id)
+  select gfull, ('7e570000-0000-4000-8000-0000000' || lpad(i::text, 5, '0'))::uuid from generate_series(10009, 10047) i;
+  assert (select count(*) from public.group_members where group_id = gfull) = 50, 'the coaching group is not full';
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f6, 'role', 'authenticated')::text, true);
+  begin perform public.join_public_group(gfull); assert false, 'joined a full coaching group';
+  exception when others then assert sqlerrm = 'group full', 'wrong refusal for a full coaching group: ' || sqlerrm; checks := checks + 1; end;
+  checks := checks + 1;
+
+  -- 200 new follows a day.
+  reset role;
+  insert into public.follows (follower, followee)
+  select f7, ('7e570000-0000-4000-8000-0000000' || lpad(i::text, 5, '0'))::uuid from generate_series(10009, 10208) i;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f7, 'role', 'authenticated')::text, true);
+  begin perform public.follow(f2); assert false, 'followed past 200 in a day';
+  exception when others then assert sqlerrm = 'too many new follows today', 'wrong refusal at 200 a day: ' || sqlerrm; checks := checks + 1; end;
+  reset role;
+  update public.follows set created_at = now() - interval '2 days' where follower = f7;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f7, 'role', 'authenticated')::text, true);
+  perform public.follow(f2);
+  assert exists (select 1 from public.follows where follower = f7 and followee = f2), 'could not follow after the day passed';
+  -- 1000 people in all.
+  reset role;
+  insert into auth.users (id, email, aud, role)
+  select ('7e570000-0000-4000-8000-0000001' || lpad(i::text, 5, '0'))::uuid, 'fg' || i || '@test.invalid', 'authenticated', 'authenticated'
+  from generate_series(1, 800) i;
+  insert into public.profiles (id, name)
+  select ('7e570000-0000-4000-8000-0000001' || lpad(i::text, 5, '0'))::uuid, 'Bulk ' || i from generate_series(1, 800) i;
+  insert into public.follows (follower, followee, created_at)
+  select f7, ('7e570000-0000-4000-8000-0000001' || lpad(i::text, 5, '0'))::uuid, now() - interval '3 days' from generate_series(1, 799) i;
+  assert (select count(*) from public.follows where follower = f7) = 1000, 'f7 does not follow 1000';
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', f7, 'role', 'authenticated')::text, true);
+  begin perform public.follow(f4); assert false, 'followed past 1000';
+  exception when others then assert sqlerrm = 'following too many people', 'wrong refusal at 1000: ' || sqlerrm; checks := checks + 1; end;
+  checks := checks + 1;
+
+  -- Deleting an account takes its follows with it.
+  reset role;
+  delete from auth.users where id = f4;
+  assert not exists (select 1 from public.follows where follower = f4 or followee = f4), 'follows survived their account';
+  checks := checks + 1;
+
+  -- Clean up.
+  delete from auth.users where id in (f1, f2, f3, f4, f5, f6, f7, f8)
+    or id::text like '7e570000-0000-4000-8000-0000000%' or id::text like '7e570000-0000-4000-8000-0000001%';
+  delete from public.groups where id in (gpub, gpriv, gfull);
+  assert not exists (select 1 from public.profiles where id::text like '7e570000-0000-4000-8000-0000000f%'), 'follow test people left behind';
+  assert not exists (select 1 from public.follows where follower::text like '7e570000-%'), 'follows left behind';
+
+  perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
+end $$;
+
 select 'PASS: ' || current_setting('pathletics.checks') || ' checks' as result;

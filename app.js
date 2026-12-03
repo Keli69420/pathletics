@@ -18,6 +18,7 @@ import {
 import * as PAGES from "./planpages.js";
 import { initMarket, marketOpen, closeMarket, marketHtml, marketClick, marketSubmit } from "./market.js";
 import { initHome, homeHtml, homeClick } from "./home.js";
+import { initFollow, followOpen, closeFollow, followHtml, followClick, followSubmit, privacyHtml, followersRowHtml } from "./follow.js";
 import { AVATAR_PX, cropRect, cleanAvatar } from "./picture.js";
 import { activitySnapshot, skillSnapshot } from "./share-logic.js";
 import { cleanTier, progressSnapshot } from "./coach-logic.js";
@@ -276,6 +277,7 @@ function render() {
   if (noPlanPage) main.innerHTML = marketOpen() ? marketHtml() : planPageOpen() ? planPageHtml() : `<section class="plan">${plansListHtml("Pick your plan")}</section>`;
   else if (sharing()) main.innerHTML = shareHtml();
   // Find plans, or a shared plan opened from a post: over whatever tab he's on.
+  else if (followOpen()) main.innerHTML = followHtml();
   else if (marketOpen()) main.innerHTML = marketHtml();
   else if (page === "home" && homeTab) main.innerHTML = homeHtml();
   else if (page === "groups") main.innerHTML = groupsHtml();
@@ -696,6 +698,7 @@ function profileHtml() {
         <div class="gold"><b class="num">${all.prs}</b><span>${all.prs === 1 ? "PR" : "PRs"}</span></div>
       </div>
       <button type="button" class="back edit" data-act="editprofile">Edit profile</button>
+      ${groupsOn ? followersRowHtml() : ""}
       <h2 class="sect">Activities</h2>
       ${acts.length ? `<ul class="acts">${acts.map(activityHtml).join("")}</ul>` : `<p class="empty">Saved workouts show up here.</p>`}
       <h2 class="sect">Settings</h2>
@@ -778,6 +781,7 @@ function settingHtml(key) {
           : `<p>Everything you log is saved on this phone only. Nothing is sent anywhere.</p>`}
         <p>Keep Pathletics on your home screen: deleting it from there deletes your logs too.</p>
       </div>
+      ${groupsOn ? privacyHtml() : ""}
       ${groupsOn ? coachesHtml() : ""}`;
   }
   return `
@@ -891,7 +895,8 @@ root.addEventListener("submit", (e) => {
     return;
   }
   if (e.target.matches("form.pform")) {
-    marketSubmit(e.target);
+    if (e.target.dataset.form?.startsWith("f-")) followSubmit(e.target);
+    else marketSubmit(e.target);
     e.target.querySelector("input")?.blur();
     return;
   }
@@ -943,7 +948,12 @@ root.addEventListener("click", (e) => {
     homeClick(act, btn);
     return;
   }
+  if (act.startsWith("f-")) {
+    followClick(act, btn);
+    return;
+  }
   if (act.startsWith("m-")) {
+    if (act === "m-view") closeFollow(); // from a person page: show the plan at once
     flush();
     marketClick(act, btn);
     return;
@@ -1096,6 +1106,7 @@ meEl.addEventListener("click", () => {
   stopShare();
   closePlanPage();
   closeMarket();
+  closeFollow();
   opened = null;
   setting = null;
   if (page === "profile") page = before;
@@ -1109,7 +1120,7 @@ meEl.addEventListener("click", () => {
 pagesEl.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-page]");
   if (!btn) return;
-  if (btn.dataset.page === page && viewing == null && !sharing() && !planPageOpen() && !marketOpen()) {
+  if (btn.dataset.page === page && viewing == null && !sharing() && !planPageOpen() && !marketOpen() && !followOpen()) {
     toTop();
     if (page === "groups") enterGroups(); // tapping Groups again looks for new posts
     return;
@@ -1118,6 +1129,7 @@ pagesEl.addEventListener("click", (e) => {
   stopShare();
   closePlanPage();
   closeMarket();
+  closeFollow();
   page = btn.dataset.page;
   viewing = null;
   opened = null;
@@ -1135,6 +1147,7 @@ function goTo(p) {
   stopShare();
   closePlanPage();
   closeMarket();
+  closeFollow();
   page = p === "today" || p === "plan" ? p : "today";
   viewing = null;
   opened = null;
@@ -1189,6 +1202,7 @@ initHome({
     return list[i + 1] ?? { done: true };
   },
 });
+initFollow({ esc, LEFT, RIGHT, armed, render, toTop, page: () => page });
 initMarket({ myTier, esc, LEFT, RIGHT, armed, render, toTop, avatarHtml, goPlan, goGroups: () => goGroups() });
 
 initPlans({

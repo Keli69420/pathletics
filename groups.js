@@ -18,7 +18,7 @@ let ctx;
 export function initGroups(c) { ctx = c; initCoach(c); }
 const esc = (s) => ctx.esc(s);
 
-const POSTS = "id,kind,audience,group_id,plan_id,caption,snapshot,created_at,author:profiles(id,name)";
+export const POSTS = "id,kind,audience,group_id,plan_id,caption,snapshot,created_at,author:profiles(id,name)";
 const FEED_MAX = 30;
 export const GROUP_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8.5" r="3.5"/><path d="M2.5 19.5c.9-3.4 3.4-5.2 6.5-5.2s5.6 1.8 6.5 5.2"/><path d="M15.5 5.3a3.5 3.5 0 0 1 0 6.4M17.6 14.6c2 .7 3.3 2.4 3.9 4.9"/></svg>`;
 
@@ -117,6 +117,8 @@ function codeHtml() {
     <button type="button" class="quiet" data-act="g-signout">Sign out</button>`;
 }
 
+const SEARCH_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></svg>`;
+
 function homeHtml() {
   const rows = G.groups == null ? `<li class="gload">Loading…</li>` : G.groups.map((g) => `
     <li><button type="button" class="row" data-act="g-open" data-id="${g.id}">
@@ -126,7 +128,8 @@ function homeHtml() {
   return `
     ${head("Groups")}
     ${noteLine()}${errBox()}
-    <ul class="card rows gtop">${rows}
+    <ul class="card rows gtop">
+      <li><button type="button" class="row add" data-act="f-find"><span class="gicon plus" aria-hidden="true">${SEARCH_ICON}</span><span class="rtext"><b>Find people and groups</b></span></button></li>${rows}
       <li><button type="button" class="row add" data-act="g-new"><span class="gicon plus" aria-hidden="true">+</span><span class="rtext"><b>New group</b></span></button></li>
       <li><button type="button" class="row add" data-act="g-joingroup"><span class="gicon plus" aria-hidden="true">#</span><span class="rtext"><b>Join with a code</b></span></button></li>
     </ul>
@@ -171,6 +174,12 @@ function settingsHtml() {
         <div class="card group">${field("Name", `name="name" type="text" maxlength="${NAME_MAX}" autocomplete="off" autocapitalize="words" value="${esc(g.name)}"`)}</div>
         ${submit("Save")}
       </form>
+      ${g.owner ? `<h2 class="sect">Visibility</h2>
+      <ul class="card rows"><li><button type="button" class="row" role="switch" aria-checked="${g.public === true}" data-act="g-public"${g.publicBusy ? " disabled" : ""}>
+        <span class="rtext"><b>Public group</b></span>
+        <span class="pswitch${g.public === true ? " on" : ""}" aria-hidden="true"><i></i></span>
+      </button></li></ul>
+      <p class="foot">Public: anyone can find this group and join, up to its size limit. Private: invite code only. Everyone who joins can see the group's posts and its members.</p>` : ""}
       <h2 class="sect">Members</h2>
       ${members}` : ""}
     ${g.owner ? `
@@ -339,15 +348,24 @@ function feedHtml(list, empty) {
 }
 
 // His own picture as he set it on this phone; anyone else's as the server has it, else an initial.
-function avatarOf(person) {
+export function avatarOf(person) {
   if (!person) return ctx.PERSON;
   if (person.id === me()?.id) return ctx.avatarHtml();
   const pic = avatars.get(person.id);
   return pic ? `<img src="${pic}" alt="">` : esc(person.name.charAt(0).toUpperCase());
 }
 
+// Someone else's name opens their page (follow.js).
+function authorName(p, preview) {
+  const a = p.author;
+  if (!a) return "Former member";
+  if (preview || a.id === me()?.id) return esc(a.name);
+  return `<button type="button" class="gname" data-act="f-person" data-id="${a.id}" data-name="${esc(a.name)}">${esc(a.name)}</button>`;
+}
+
 // A post looks like one of his own activity cards, with who shared it and when.
-function postHtml(p, preview = false) {
+// external: drawn outside the Groups tab (Home, a person page), where group staff powers do not apply.
+export function postHtml(p, preview = false, external = false) {
   const s = p.snap;
   const stat = (label, value, hue) => `<span class="${hue}"><small>${label}</small><b class="num">${esc(value)}</b></span>`;
   let body;
@@ -373,7 +391,7 @@ function postHtml(p, preview = false) {
   let action = "";
   if (!preview) {
     const mine = p.author?.id === me()?.id;
-    const owner = G.view === "group" && (G.group?.owner || G.group?.admin);
+    const owner = !external && G.view === "group" && (G.group?.owner || G.group?.admin);
     action = mine ? `<button type="button" class="gact" data-act="g-delpost" data-id="${p.id}" data-confirm="Tap again to delete">Delete</button>`
       : owner ? `<button type="button" class="gact" data-act="g-delpost" data-id="${p.id}" data-confirm="Tap again to remove">Remove</button>`
       : `<button type="button" class="gact" data-act="g-report" data-id="${p.id}">Report</button>`;
@@ -382,7 +400,7 @@ function postHtml(p, preview = false) {
     <li><div class="card act post">
       <span class="actwho">
         <span class="avatar sm">${avatarOf(p.author)}</span>
-        <span class="actmeta"><b>${esc(p.author?.name || "Former member")}</b><small>${esc(preview ? "Now" : timeAgo(p.at, Date.now()))}</small></span>
+        <span class="actmeta"><b>${authorName(p, preview)}</b><small>${esc(preview ? "Now" : timeAgo(p.at, Date.now()))}</small></span>
         ${action}
       </span>
       ${body}
@@ -576,7 +594,7 @@ async function openGroup(g, view = "group") {
     const [posts, mem, info, flags] = await Promise.all([
       rest(`posts?select=${POSTS}&group_id=eq.${g.id}&order=created_at.desc&limit=${FEED_MAX}`),
       rest(`group_members?select=role,user:profiles(id,name)&group_id=eq.${g.id}&order=joined_at`),
-      rest(`groups?select=id,name,kind&id=eq.${g.id}`), // its name, also when he came in by a code
+      rest(`groups?select=id,name,kind,public&id=eq.${g.id}`), // its name, also when he came in by a code
       rpc("my_progress_sharing"), // his own flag; the server never shows him anyone else's
     ]);
     if (n !== seqGroup || G.group?.id !== g.id) return;
@@ -597,6 +615,7 @@ async function openGroup(g, view = "group") {
     Object.assign(G.group, {
       name: cleanGroup({ group: info?.[0] })?.name || G.group.name,
       kind: info?.[0]?.kind === "coaching" ? "coaching" : "friends",
+      public: info?.[0]?.public === true,
       posts: (posts || []).map(cleanPost).filter(Boolean),
       members,
       owner,
@@ -614,16 +633,19 @@ async function openGroup(g, view = "group") {
 }
 
 // Other people's pictures, once each while the app is open.
-async function fetchAvatars(ids) {
+export async function fetchAvatars(ids, done = null) {
   const want = [...new Set(ids.filter((id) => id && id !== me()?.id && !avatars.has(id)))];
   if (!want.length) return;
   want.forEach((id) => avatars.set(id, ""));
-  try {
-    const rows = await rest(`profiles?select=id,avatar&id=in.(${want.join(",")})`);
-    for (const r of rows || []) if (want.includes(r.id)) avatars.set(r.id, cleanAvatar(r.avatar));
-    if (rows?.some((r) => r.avatar)) redraw();
-  } catch {
-    want.forEach((id) => avatars.delete(id));
+  for (let i = 0; i < want.length; i += 100) {
+    const chunk = want.slice(i, i + 100);
+    try {
+      const rows = await rpc("avatars", { p_ids: chunk });
+      for (const r of Array.isArray(rows) ? rows : []) if (chunk.includes(r?.id)) avatars.set(r.id, cleanAvatar(r.avatar));
+      if (Array.isArray(rows) && rows.some((r) => r?.avatar)) (done || redraw)();
+    } catch {
+      chunk.forEach((id) => avatars.delete(id));
+    }
   }
 }
 
@@ -660,7 +682,7 @@ async function push(p) {
 /* ---------- forms ---------- */
 
 // The server's 'too many groups' gets the same sentence as the check before it, for his tier.
-const words = (e) => (e?.kind === "bad"
+export const words = (e) => (e?.kind === "bad"
   ? (e.body?.message === "too many groups" ? limitText("groups", (ctx.myTier?.() ?? "free")) : refusal(e.body) || errText(e))
   : errText(e));
 
@@ -802,6 +824,27 @@ export async function groupsClick(act, btn) {
     ctx.render?.();
     return;
   }
+  if (act === "g-public") {
+    const g = G.group;
+    if (!g || !g.owner || g.publicBusy) return;
+    const on = g.public !== true;
+    g.public = on; // shown at once; put back if the server says no
+    g.publicBusy = true;
+    G.note = "";
+    redraw();
+    try {
+      await rpc("set_group_public", { p_group: g.id, p_on: on });
+      g.publicBusy = false;
+      redraw();
+    } catch (e) {
+      g.publicBusy = false;
+      g.public = !on;
+      if (e?.kind === "auth") { failed(e); return; }
+      G.error = words(e);
+      redraw();
+    }
+    return;
+  }
   if (act === "g-shareno") { markAsked(id); redraw(); return; }
   if (act === "g-unshare") { G.share = null; ctx.render(); ctx.toTop(); return; }
   if (act === "g-gogroups") { G.share = null; ctx.goGroups(); return; }
@@ -840,7 +883,8 @@ export async function groupsClick(act, btn) {
       if (!ctx.armed(btn, "Tap again to report")) return;
       await rpc("report_post", { p_post: id, p_reason: "" });
       G.note = "Reported. Thanks for telling us.";
-      redraw();
+      if (document.getElementById("gbody")) redraw();
+      else { btn.textContent = "Reported"; btn.disabled = true; } // Home or a person page: no note line there
     } else if (act === "g-remove") {
       if (!ctx.armed(btn, "Tap again")) return;
       await rest(`group_members?group_id=eq.${G.group.id}&user_id=eq.${id}`, { method: "DELETE" });
@@ -924,4 +968,14 @@ async function post(btn) {
   ctx.goGroups(true);
   if (g) openGroup(g);
   else { G.view = "home"; load(); }
+}
+
+// For follow.js: open a group he found (he is in it now). The members, and so his role, load with it.
+export function openFoundGroup(g) {
+  if (!g || !me()) return;
+  G.note = "";
+  G.error = "";
+  G.view = "home";
+  ctx.goGroups(true);
+  openGroup({ id: g.id, name: g.name, kind: g.kind, owner: false, admin: false });
 }

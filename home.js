@@ -1,7 +1,8 @@
-// The Home tab: your streak, this week, what's next, and (later) a feed. app.js hands over
+// The Home tab: your streak, this week, what's next, and the Following feed. app.js hands over
 // the helpers and his data in initHome().
 import { weekStreak, totalWorkouts, thisWeek } from "./home-logic.js";
 import { groupsOn, accountValue } from "./groups.js";
+import { followingHtml } from "./follow.js";
 
 let ctx = null;
 export function initHome(c) { ctx = c; }
@@ -42,11 +43,10 @@ const upNextHtml = () => {
   return `<h2 class="sect">Up next</h2><ul class="card rows"><li>${row}</li></ul>`;
 };
 
-// The feed. For now just a link to the Groups tab; the real posts go here later.
+// The feed: posts shared with everyone by the people he follows (follow.js). Nothing when signed out.
 export function feedHtml() {
   if (!groupsOn || accountValue() !== "Signed in") return "";
-  return `<h2 class="sect">Feed</h2>
-    <ul class="card rows"><li><button type="button" class="row" data-act="h-go" data-to="groups"><span class="rtext"><b>Posts from your groups and everyone</b></span>${ctx.RIGHT}</button></li></ul>`;
+  return followingHtml();
 }
 
 export function homeHtml() {
