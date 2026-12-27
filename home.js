@@ -3,6 +3,7 @@
 import { weekStreak, totalWorkouts, thisWeek } from "./home-logic.js";
 import { groupsOn, accountValue } from "./groups.js";
 import { followingHtml } from "./follow.js";
+import { SOCIAL } from "./config.js";
 
 let ctx = null;
 export function initHome(c) { ctx = c; }
@@ -43,9 +44,10 @@ const upNextHtml = () => {
   return `<h2 class="sect">Up next</h2><ul class="card rows"><li>${row}</li></ul>`;
 };
 
-// The feed: posts shared with everyone by the people he follows (follow.js). Nothing when signed out.
+// The feed: posts shared with everyone by the people he follows (follow.js). Nothing when signed out
+// or while the social part is off.
 export function feedHtml() {
-  if (!groupsOn || accountValue() !== "Signed in") return "";
+  if (!SOCIAL || !groupsOn || accountValue() !== "Signed in") return "";
   return followingHtml();
 }
 

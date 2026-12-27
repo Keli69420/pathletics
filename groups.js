@@ -9,7 +9,8 @@ import {
   cleanPost, cleanGroup, cleanMember, cleanCode, fmtCode, timeAgo, checkJoin, joinError, refusal, CAPTION_MAX, NAME_MAX,
 } from "./share-logic.js";
 import { cleanAvatar } from "./picture.js";
-import { initCoach, coachMember, coachGroupLoad, coachGroupClick, setSharing, sendProgress, studentLoad, studentHtml } from "./coach.js";
+import { SOCIAL } from "./config.js";
+import { initCoach, coachView, coachMember, studentsOverview, coachGroupLoad, coachGroupClick, setSharing, sendProgress, studentLoad, studentHtml } from "./coach.js";
 
 export const groupsOn = configured;
 
@@ -129,28 +130,30 @@ function homeHtml() {
     ${head("Groups")}
     ${noteLine()}${errBox()}
     <ul class="card rows gtop">
-      <li><button type="button" class="row add" data-act="f-find"><span class="gicon plus" aria-hidden="true">${SEARCH_ICON}</span><span class="rtext"><b>Find people and groups</b></span></button></li>${rows}
+      ${SOCIAL ? `<li><button type="button" class="row add" data-act="f-find"><span class="gicon plus" aria-hidden="true">${SEARCH_ICON}</span><span class="rtext"><b>Find people and groups</b></span></button></li>` : ""}${rows}
       <li><button type="button" class="row add" data-act="g-new"><span class="gicon plus" aria-hidden="true">+</span><span class="rtext"><b>New group</b></span></button></li>
       <li><button type="button" class="row add" data-act="g-joingroup"><span class="gicon plus" aria-hidden="true">#</span><span class="rtext"><b>Join with a code</b></span></button></li>
     </ul>
-    <h2 class="sect">Everyone</h2>
-    ${feedHtml(G.feed, "Nothing shared with everyone yet.")}`;
+    ${SOCIAL ? `<h2 class="sect">Everyone</h2>
+    ${feedHtml(G.feed, "Nothing shared with everyone yet.")}` : ""}`;
 }
 
 function groupHtml() {
   const g = G.group;
   const n = g.members?.length;
+  const coach = coachView(g); // his students come first, in place of the member list
   return `
     ${back("g-home", "Groups")}
     ${g.kind === "coaching" ? `<p class="eyebrow">Coaching group</p>` : ""}
     <div class="ghead">${head(g.name, n ? ctx.count(n, "member", "members") : "")}<button type="button" class="gear" data-act="g-settings" aria-label="Group settings">${GEAR}</button></div>
     ${noteLine()}${errBox()}
+    ${coach ? studentsHtml(g) : ""}
     ${g.owner || g.admin ? inviteHtml(g) : ""}
     ${g.owner ? "" : consentHtml(g)}
     <h2 class="sect">Posts</h2>
     ${feedHtml(g.posts, "Nothing here yet. Share a saved workout, or a skill from Progress.")}
-    <h2 class="sect">Members</h2>
-    ${g.members == null ? `<p class="empty">Loading…</p>` : `<ul class="card rows">${g.members.map(memberHtml).join("")}</ul>`}
+    ${coach ? "" : `<h2 class="sect">Members</h2>
+    ${g.members == null ? `<p class="empty">Loading…</p>` : `<ul class="card rows">${g.members.map(memberHtml).join("")}</ul>`}`}
 `;
 }
 
@@ -174,7 +177,7 @@ function settingsHtml() {
         <div class="card group">${field("Name", `name="name" type="text" maxlength="${NAME_MAX}" autocomplete="off" autocapitalize="words" value="${esc(g.name)}"`)}</div>
         ${submit("Save")}
       </form>
-      ${g.owner ? `<h2 class="sect">Visibility</h2>
+      ${g.owner && (SOCIAL || g.public === true) ? `<h2 class="sect">Visibility</h2>
       <ul class="card rows"><li><button type="button" class="row" role="switch" aria-checked="${g.public === true}" data-act="g-public"${g.publicBusy ? " disabled" : ""}>
         <span class="rtext"><b>Public group</b></span>
         <span class="pswitch${g.public === true ? " on" : ""}" aria-hidden="true"><i></i></span>
@@ -213,7 +216,7 @@ function settingsMemberHtml(m) {
 }
 
 function inviteHtml(g) {
-  if (!g.code) return `<button type="button" class="sharebtn" data-act="g-invite">Invite friends</button>`;
+  if (!g.code) return `<button type="button" class="sharebtn" data-act="g-invite">${g.kind === "coaching" ? "Invite students" : "Invite friends"}</button>`;
   return `
     <div class="card invite">
       <p class="clabel">Invite code</p>
@@ -230,13 +233,34 @@ function memberHtml(m) {
   const watch = G.group.owner && G.group.kind === "coaching" && !you && !m.owner;
   const shares = watch && G.group.shares?.has(m.id);
   const sub = [ROLE(m), watch ? (shares ? "Sharing progress" : "Not sharing") : "", co?.sub || ""].filter(Boolean).join(" · ");
-  const text = `<b>${esc(m.name)}${you ? " (you)" : ""}</b>${sub ? `<small>${sub}</small>` : ""}`;
+  return personRow(m, `${esc(m.name)}${you ? " (you)" : ""}`, [sub], shares, co);
+}
+
+// A row with someone's picture and name, the small lines under it, and the coach's button and picker.
+function personRow(m, name, lines, opens, co) {
+  const text = `<b>${name}</b>${lines.filter(Boolean).map((l) => `<small>${l}</small>`).join("")}`;
   return `
     <li class="mrow">
       <span class="avatar sm">${avatarOf(m)}</span>
-      ${shares ? `<button type="button" class="rtext gname" data-act="g-student" data-id="${m.id}">${text}</button>` : `<span class="rtext">${text}</span>`}
+      ${opens ? `<button type="button" class="rtext gname" data-act="g-student" data-id="${m.id}">${text}</button>` : `<span class="rtext">${text}</span>`}
       ${co ? co.button : ""}
     </li>${co?.below || ""}`;
+}
+
+// The coach's overview: everyone but himself, the ones who have gone quiet first.
+function studentsHtml(g) {
+  const title = `<h2 class="sect">Students</h2>`;
+  if (g.members == null) return `${title}<p class="empty">Loading…</p>`;
+  const { line, list } = studentsOverview(g.id, g.members.filter((m) => !m.owner && m.id !== me()?.id), g.shares);
+  if (!list.length) return `${title}<p class="empty">No students yet. Send them the invite code.</p>`;
+  const row = ({ m, shares, lines }) => {
+    const co = coachMember(m, g);
+    return personRow(m, esc(m.name), [...lines, co?.sub], shares, co);
+  };
+  return `
+    ${title}
+    ${line ? `<p class="foot">${line}</p>` : ""}
+    <ul class="card rows">${list.map(row).join("")}</ul>`;
 }
 
 /* ---------- sharing progress with a coach ---------- */
@@ -359,7 +383,7 @@ export function avatarOf(person) {
 function authorName(p, preview) {
   const a = p.author;
   if (!a) return "Former member";
-  if (preview || a.id === me()?.id) return esc(a.name);
+  if (!SOCIAL || preview || a.id === me()?.id) return esc(a.name);
   return `<button type="button" class="gname" data-act="f-person" data-id="${a.id}" data-name="${esc(a.name)}">${esc(a.name)}</button>`;
 }
 
@@ -456,12 +480,12 @@ function audienceHtml() {
         <span class="rtext"><b>${esc(label)}</b><small>${esc(sub)}</small></span>
       </button></li>`;
   };
-  return `
+  return `${!SOCIAL && !G.groups.length ? "" : `
     <ul class="card rows" role="radiogroup" aria-label="Share with">
       ${G.groups.map((g) => opt(g.id, g.name, "Your group")).join("")}
-      ${opt("everyone", "Everyone", "Every Pathletics member")}
-    </ul>
-    ${G.groups.length ? "" : `<p class="foot">You're not in a group yet. Make one under Groups, or pick Everyone.</p>`}`;
+      ${SOCIAL ? opt("everyone", "Everyone", "Every Pathletics member") : ""}
+    </ul>`}
+    ${G.groups.length ? "" : `<p class="foot">You're not in a group yet. Make one under Groups${SOCIAL ? ", or pick Everyone" : ""}.</p>`}`;
 }
 
 /* ---------- Settings → Account ---------- */
@@ -530,7 +554,7 @@ function failed(e) {
   redraw();
 }
 
-// Opening the tab: his groups and the Everyone feed, or the open group again.
+// Opening the tab: his groups (and the Everyone feed, when on), or the open group again.
 export function enterGroups() {
   G.note = "";
   G.error = "";
@@ -563,7 +587,7 @@ async function load() {
     const [mem, flags, feed] = await Promise.all([
       rest(`group_members?select=role,group:groups(id,name,kind)&user_id=eq.${uid}&order=joined_at.desc`),
       rpc("my_progress_sharing"),
-      rest(`posts?select=${POSTS}&audience=eq.everyone&order=created_at.desc&limit=${FEED_MAX}`),
+      SOCIAL ? rest(`posts?select=${POSTS}&audience=eq.everyone&order=created_at.desc&limit=${FEED_MAX}`) : [],
     ]);
     if (n !== seqHome) return;
     G.groups = (mem || []).map((r) => {
@@ -626,7 +650,7 @@ async function openGroup(g, view = "group") {
     setMineOn(g.id, G.group.myShare);
     redraw();
     fetchAvatars([...G.group.posts.map((p) => p.author?.id), ...members.map((m) => m.id)]);
-    if (G.group.owner && G.group.kind === "coaching") coachGroupLoad(g.id);
+    if (G.group.owner && G.group.kind === "coaching") coachGroupLoad(g.id, [...G.group.shares]);
   } catch (e) {
     if (n === seqGroup) failed(e);
   }
@@ -945,7 +969,7 @@ export async function groupsClick(act, btn) {
 
 async function post(btn) {
   const sh = G.share;
-  if (!sh?.audience || sh.sending) return;
+  if (!sh?.audience || sh.sending || (!SOCIAL && sh.audience === "everyone")) return;
   sh.sending = true;
   btn.disabled = true;
   btn.textContent = "Sharing…";

@@ -6,6 +6,7 @@
 // it again after he changed it. Nothing here works signed out, and nothing is on the open web.
 
 import { configured, me, rest, rpc, errText } from "./social.js";
+import { SOCIAL } from "./config.js";
 import { refusal, timeAgo } from "./share-logic.js";
 import { planBlock, limitText } from "./coach-logic.js";
 import { cleanAvatar } from "./picture.js";
@@ -82,7 +83,7 @@ export function shareBlockHtml(plan) {
     <h3 class="pweekname">Share</h3>
     <ul class="card rows">
       <li><button type="button" class="row" data-act="m-share" data-plan="${plan.id}"${M.busy ? " disabled" : ""}>
-        <span class="rtext"><b>Share to a group or everyone</b><small>As a post, like a workout</small></span>${ctx.RIGHT}
+        <span class="rtext"><b>${SOCIAL ? "Share to a group or everyone" : "Share to a group"}</b><small>As a post, like a workout</small></span>${ctx.RIGHT}
       </button></li>
       <li><button type="button" class="row" role="switch" aria-checked="${listed}" data-act="m-list" data-plan="${plan.id}"${M.busy ? " disabled" : ""}>
         <span class="rtext"><b>In the marketplace</b><small>${listed ? "Every member can find it" : "Off: only people you share it with see it"}</small></span>

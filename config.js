@@ -3,3 +3,6 @@
 // Empty: Groups is switched off, and the app is exactly what it was before Groups.
 export const SUPABASE_URL = "https://wdmfmigipckgzfjamdje.supabase.co";
 export const SUPABASE_KEY = "sb_publishable_ZBbDCcNyyAs0IFYvrTgWyw_klzIKuax";
+
+// Following, finding people, public posts and groups; off since 27 Dec, private coaching comes first.
+export const SOCIAL = false;

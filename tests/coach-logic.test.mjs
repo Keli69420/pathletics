@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanTier, limitsFor, countPlans, planBlock, limitText, groupBlock, cleanAssignment, assignedPlan, mergePlan, needsUpdate, progressSnapshot, cleanProgress } from "../coach-logic.js";
+import { cleanTier, limitsFor, countPlans, planBlock, limitText, groupBlock, cleanAssignment, assignedPlan, mergePlan, needsUpdate, progressSnapshot, cleanProgress, studentSummary, sortStudents, lastWorkoutText, localDay, shiftWeeks } from "../coach-logic.js";
 import { newPlan, copyPlan, cleanPlan, sessionsOfAny, toProgramPlan } from "../plans.js";
 
 const built = (n) => Array.from({ length: n }, (_, i) => ({ id: `b${i}` }));
@@ -400,4 +400,65 @@ test("progressSnapshot stays under the server's 200 KB even at every cap", () =>
   assert.ok(new TextEncoder().encode(JSON.stringify(snap)).length <= 200000);
   assert.ok(snap.workouts.length > 0 && snap.workouts.length < 60);
   assert.equal(snap.workouts[0].date, "2026-03-01"); // the newest are the ones kept
+});
+
+// 2026-12-27 is a Sunday; weeks run Monday to Sunday. Noon times keep the local day in any timezone.
+const TODAY = "2026-12-27";
+const sentOn = (day, weeks, last) => ({ updated_at: new Date(`${day}T12:00:00`).toISOString(), weeks, last });
+const WEEKS = [{ ago: 1, workouts: 3, sets: 9 }, { ago: 0, workouts: 2, sets: 6 }];
+
+test("studentSummary: a fresh upload", () => {
+  assert.deepEqual(studentSummary(sentOn("2026-12-26", WEEKS, "2026-12-24"), TODAY), { last: "2026-12-24", daysSince: 3, week: 2, quiet: false });
+});
+
+test("studentSummary: older uploads count nothing for this week", () => {
+  assert.deepEqual(studentSummary(sentOn("2026-12-20", WEEKS, "2026-12-20"), TODAY), { last: "2026-12-20", daysSince: 7, week: 0, quiet: true });
+  assert.deepEqual(studentSummary(sentOn("2026-12-06", WEEKS, "2026-12-06"), TODAY), { last: "2026-12-06", daysSince: 21, week: 0, quiet: true });
+});
+
+test("studentSummary: no workouts yet", () => {
+  for (const last of [null, undefined, "", "soon", 5]) {
+    assert.deepEqual(studentSummary(sentOn(TODAY, [], last), TODAY), { last: "", daysSince: null, week: 0, quiet: true });
+  }
+});
+
+test("studentSummary: junk is null, junk weeks are skipped", () => {
+  for (const j of [null, undefined, 5, "x", [], {}, { updated_at: "x", weeks: [] }, { updated_at: new Date().toISOString(), weeks: null }]) {
+    assert.equal(studentSummary(j, TODAY), null);
+  }
+  const s = studentSummary(sentOn(TODAY, [null, 3, { ago: "0", workouts: 4 }, { ago: 0, workouts: -1 }, { ago: 0, workouts: 1 }], TODAY), TODAY);
+  assert.equal(s.week, 1);
+});
+
+test("studentSummary: a date or upload in the future counts as today", () => {
+  const s = studentSummary(sentOn("2026-12-29", WEEKS, "2026-12-29"), TODAY);
+  assert.deepEqual(s, { last: TODAY, daysSince: 0, week: 2, quiet: false });
+});
+
+test("shiftWeeks moves weeks from the upload day to today", () => {
+  assert.deepEqual(shiftWeeks([{ ago: 0 }, { ago: 2 }], "2026-12-20", TODAY), [{ ago: 1 }, { ago: 3 }]);
+  assert.deepEqual(shiftWeeks([{ ago: 0 }], "2026-12-21", TODAY), [{ ago: 0 }]);
+  assert.deepEqual(shiftWeeks([{ ago: 0 }], "", TODAY), [{ ago: 0 }]);
+  assert.equal(localDay(NaN), "");
+});
+
+test("sortStudents: longest quiet first, ties by name, non-sharers last", () => {
+  const s = (name, daysSince, shares = true) => ({ name, shares, summary: shares && daysSince !== undefined ? { daysSince } : null });
+  const list = [s("Zed", 0, false), s("Cy", 1), s("Bo", 9), s("Dee", null), s("Al", 9), s("Amy", 0, false), s("Ed", null), s("Fi", undefined)];
+  assert.deepEqual(sortStudents(list).map((x) => x.name), ["Dee", "Ed", "Al", "Bo", "Cy", "Fi", "Amy", "Zed"]);
+});
+
+test("lastWorkoutText", () => {
+  assert.deepEqual([null, 0, 1, 3, 13, 14, 21].map(lastWorkoutText), ["No workouts yet", "Trained today", "Trained yesterday", "Trained 3 days ago", "Trained 13 days ago", "Trained 2 weeks ago", "Trained 3 weeks ago"]);
+});
+
+test("a workout this week from a deleted plan is never 'quiet' or 'none yet'", () => {
+  const up = new Date(2026, 11, 27, 12).toISOString();
+  const weeks = [{ ago: 0, workouts: 2, sets: 9 }];
+  for (const last of [null, "2026-12-01"]) {
+    const s = studentSummary({ updated_at: up, weeks, last }, "2026-12-27");
+    assert.deepEqual(s, { last: "", daysSince: null, week: 2, quiet: false });
+    const quiet = { last: "2026-12-10", daysSince: 17, week: 0, quiet: true };
+    assert.deepEqual(sortStudents([{ name: "A", shares: true, summary: s }, { name: "B", shares: true, summary: quiet }]).map((x) => x.name), ["B", "A"]);
+  }
 });

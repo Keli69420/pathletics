@@ -5,7 +5,8 @@
 // The pure parts are in coach-logic.js (tested). The server rules are in supabase/migrations.
 
 import { me, rest, rpc, errText } from "./social.js";
-import { cleanAssignment, assignedPlan, mergePlan, needsUpdate, cleanProgress } from "./coach-logic.js";
+import { cleanAssignment, assignedPlan, mergePlan, needsUpdate, cleanProgress,
+  studentSummary, sortStudents, lastWorkoutText, localDay, shiftWeeks } from "./coach-logic.js";
 import { fmtSet } from "./weight.js";
 import { timeAgo } from "./share-logic.js";
 import { checkPlan } from "./plans.js";
@@ -24,13 +25,22 @@ const redraw = () => ctx.render?.();
 /* ---------- the coach's side: members of a coaching group ---------- */
 
 // Which plan each member has: student id → title. picking: the member whose picker is open.
-const C = { group: "", by: new Map(), picking: "", busy: "", error: "", seq: 0 };
+// seen: sharing student id → their progress row (null: nothing uploaded); null until it has loaded.
+const C = { group: "", by: new Map(), seen: null, picking: "", busy: "", error: "", seq: 0 };
 
-// Asked when a coaching group he owns opens. Nothing here matters if it fails: rows just show no plan.
-export async function coachGroupLoad(groupId) {
+// A coaching group seen by its owner with the coach account.
+export const coachView = (group) => Boolean(group?.owner && group.kind === "coaching" && (ctx.myTier?.() ?? "free") === "coach");
+
+// Asked when a coaching group he owns opens. The two halves fail on their own: without one the rows
+// show no plan, without the other just "Sharing progress".
+export async function coachGroupLoad(groupId, shareIds = []) {
   if (!me()) return;
   const n = ++C.seq;
-  if (C.group !== groupId) { C.group = groupId; C.by = new Map(); C.picking = ""; C.error = ""; }
+  if (C.group !== groupId) { C.group = groupId; C.by = new Map(); C.seen = null; C.picking = ""; C.error = ""; }
+  await Promise.all([loadAssigned(groupId, n), loadOverview([...shareIds].filter(Boolean), n)]);
+}
+
+async function loadAssigned(groupId, n) {
   try {
     const rows = await rest(`assignments?select=student,plan:plans(id,title)&group_id=eq.${groupId}`);
     if (n !== C.seq) return;
@@ -39,12 +49,53 @@ export async function coachGroupLoad(groupId) {
   } catch { /* the rows just show no plan */ }
 }
 
+// Only the weekly counts and the newest workout's date, not the whole of what each student shares.
+async function loadOverview(ids, n) {
+  try {
+    const rows = ids.length
+      ? await rest(`progress?select=user_id,updated_at,weeks:body->weeks,last:body->workouts->0->date&user_id=in.(${ids.map(encodeURIComponent).join(",")})`)
+      : [];
+    if (n !== C.seq) return;
+    const got = new Map((Array.isArray(rows) ? rows : []).map((r) => [r?.user_id, r]));
+    C.seen = new Map(ids.map((id) => [id, got.get(id) ?? null]));
+  } catch {
+    if (n !== C.seq) return;
+    C.seen = null;
+  }
+  redraw();
+}
+
+// For the Students section in groups.js: the count line ("" until loaded) and the rows in order,
+// each { m, shares, lines } with lines the small lines about their training.
+export function studentsOverview(groupId, students, shares) {
+  const seen = C.group === groupId ? C.seen : null;
+  const today = localDay(Date.now());
+  const none = { updated_at: new Date().toISOString(), weeks: [] }; // shares, but nothing sent yet
+  const list = sortStudents(students.map((m) => {
+    const sharing = Boolean(shares?.has(m.id));
+    const summary = sharing && seen?.has(m.id) ? studentSummary(seen.get(m.id) ?? none, today) : null;
+    return { m, name: m.name, shares: sharing, summary };
+  }));
+  const trained = list.filter((x) => x.summary?.week > 0).length;
+  const off = list.filter((x) => !x.shares).length;
+  const line = seen ? `${trained} of ${list.length} trained this week${off ? ` · ${off} not sharing` : ""}` : "";
+  const lines = ({ shares: sharing, summary: s }) => {
+    if (!sharing) return ["Not sharing"];
+    if (!s) return ["Sharing progress"];
+    const week = s.week ? `${plural(s.week, "workout")} this week` : "";
+    if (!s.last && s.week) return [week];
+    const last = lastWorkoutText(s.daysSince);
+    return [s.quiet ? `<span class="quiet">${last}</span>` : last, week];
+  };
+  return { line, list: list.map((x) => ({ m: x.m, shares: x.shares, lines: lines(x) })) };
+}
+
 // His own built plans that have something in them: not saved ones, not ones a coach gave him.
 const assignable = () => (plans?.all() ?? []).filter((p) => !p.by && !p.src && !p.asg && !checkPlan(p));
 
 // For one member's row in groups.js: the line under the name, the button, and the picker below.
 export function coachMember(m, group) {
-  const on = group.owner && group.kind === "coaching" && (ctx.myTier?.() ?? "free") === "coach" && m.id !== me()?.id && plans;
+  const on = coachView(group) && m.id !== me()?.id && plans;
   if (!on) return null;
   const title = C.by.get(m.id);
   const open = C.picking === m.id;
@@ -285,7 +336,11 @@ const plural = (k, word) => `${k} ${word}${k === 1 ? "" : "s"}`;
 export function studentHtml() {
   if (St.snap == null) return `<p class="empty">Loading…</p>`;
   if (!St.snap) return `<p class="empty">${esc(St.error || "Nothing shared yet.")}</p>`;
-  const { weeks, workouts, records } = St.snap;
+  const { workouts, records } = St.snap;
+  // The weeks were counted on the day their phone sent them: move them to count from today.
+  const sent = St.at ? localDay(St.at) : "";
+  const weeks = shiftWeeks(St.snap.weeks, sent, localDay(Date.now()));
+  const stale = weeks.some((w, i) => w.ago !== St.snap.weeks[i].ago);
   const list = [...weeks].sort((a, b) => b.ago - a.ago);
   const top = Math.max(1, ...list.map((w) => w.sets));
   const week = (w) => `
@@ -303,7 +358,7 @@ export function studentHtml() {
   const rec = (r) => `<li class="mrow"><span class="rtext"><b>${esc(r.name)}</b></span><span class="val">${esc(fmtSet({ v: r.best, kg: r.kg }, r.unit))}</span></li>`;
   return `
     ${St.at ? `<p class="foot">Updated ${esc(timeAgo(St.at, Date.now()))}</p>` : ""}
-    <h2 class="sect">Last ${list.length} weeks</h2>
+    <h2 class="sect">${stale ? "Weekly totals" : `Last ${list.length} weeks`}</h2>
     ${list.length ? `<ul class="card rows">${list.map(week).join("")}</ul>` : `<p class="empty">No weeks yet.</p>`}
     <h2 class="sect">Workouts</h2>
     ${workouts.length ? `<ul class="card rows">${workouts.map(workout).join("")}</ul>` : `<p class="empty">No saved workouts yet.</p>`}

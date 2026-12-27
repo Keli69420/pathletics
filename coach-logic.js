@@ -4,7 +4,7 @@
 // these limits only ever block adding. A plan a coach assigned (it carries `asg`) never counts.
 
 import { cleanPlan, checkPlan, LIMITS } from "./plans.js";
-import { weeklyTotals, exerciseStats, hasValues } from "./logic.js";
+import { weeklyTotals, exerciseStats, hasValues, weeksAgo } from "./logic.js";
 import { setsOf } from "./weight.js";
 
 const FREE = { built: 1, saved: 5, total: 6, groups: 1, groupSize: 10, kind: "friends" };
@@ -242,4 +242,64 @@ export function cleanProgress(raw) {
     return [out];
   }).slice(0, SNAP.records);
   return { v: 1, weeks, workouts, records };
+}
+
+/* ---------- the coach's overview of his students ---------- */
+
+const pad = (n) => String(n).padStart(2, "0");
+// The day it is on this phone at a given moment, "YYYY-MM-DD"; "" for no moment.
+export function localDay(time) {
+  const d = new Date(time);
+  return Number.isFinite(d.getTime()) ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : "";
+}
+
+// A snapshot's weeks[].ago counts from the day the student's phone sent it, not from today.
+// A clock ahead of this one never moves a week into the future.
+const weeksSince = (sent, today) => (DATE.test(sent) ? Math.max(0, weeksAgo(sent, today)) : 0);
+export function shiftWeeks(weeks, sent, today) {
+  const by = weeksSince(sent, today);
+  return weeks.map((w) => ({ ...w, ago: w.ago + by }));
+}
+
+const dayNumber = (iso) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return Date.UTC(y, m - 1, d) / 86400000;
+};
+
+// One overview row from the server ({ updated_at, weeks, last }), or null for junk.
+// A week or more without a workout is quiet.
+export function studentSummary(raw, today) {
+  if (!isObj(raw) || !Array.isArray(raw.weeks) || typeof raw.updated_at !== "string") return null;
+  const sent = localDay(Date.parse(raw.updated_at));
+  if (!sent) return null;
+  const weeks = raw.weeks.slice(0, SNAP.weeks).flatMap((w) => {
+    const ago = isObj(w) ? count(w.ago, 520) : null;
+    const workouts = isObj(w) ? count(w.workouts, 10000) : null;
+    return ago == null || workouts == null ? [] : [{ ago, workouts }];
+  });
+  const week = shiftWeeks(weeks, sent, today).reduce((n, w) => n + (w.ago === 0 ? w.workouts : 0), 0);
+  let last = typeof raw.last === "string" && DATE.test(raw.last) && Number.isFinite(dayNumber(raw.last)) ? raw.last : "";
+  if (last > today) last = today; // their clock or timezone is ahead
+  // The weekly count also has workouts from plans he has since deleted, which the list (and so `last`)
+  // doesn't. With one this week, an older date would be wrong: leave it out.
+  if (week && last && weeksAgo(last, today) > 0) last = "";
+  const daysSince = last ? dayNumber(today) - dayNumber(last) : null;
+  return { last, daysSince, week, quiet: !week && (daysSince == null || daysSince >= 7) };
+}
+
+// Students { name, shares, summary }: those who share with the longest since a workout first (none
+// at all on top), then any not loaded yet, then those who don't share. Ties go by name.
+export function sortStudents(list) {
+  const group = (s) => (!s.shares ? 2 : s.summary ? 0 : 1);
+  const since = (s) => s.summary?.daysSince ?? (s.summary?.week ? 0 : Number.MAX_SAFE_INTEGER);
+  return [...list].sort((a, b) => group(a) - group(b)
+    || (group(a) === 0 ? since(b) - since(a) : 0)
+    || String(a.name).localeCompare(String(b.name)));
+}
+
+export function lastWorkoutText(daysSince) {
+  if (daysSince == null) return "No workouts yet";
+  if (daysSince <= 0) return "Trained today";
+  if (daysSince === 1) return "Trained yesterday";
+  return `Trained ${daysSince < 14 ? `${daysSince} days` : `${Math.floor(daysSince / 7)} weeks`} ago`;
 }
