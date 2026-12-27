@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanNotes, cleanBody, threadKey, byThread, unread, addSeen } from "../notes-logic.js";
+import { cleanNotes, cleanBody, threadKey, byThread, unread, addSeen, newestNote } from "../notes-logic.js";
 import { progressSnapshot, cleanProgress } from "../coach-logic.js";
 import { refusal } from "../share-logic.js";
 
@@ -60,4 +60,13 @@ test("addSeen dedupes and keeps the newest 500", () => {
 
 test("the server's refusals for notes, in words", () => {
   for (const m of ["cannot write here", "bad note", "too many notes today", "no such note"]) assert.ok(refusal({ message: m }));
+});
+
+test("newestNote: the one a notification is about", () => {
+  const n = (id, student, author, day, at) => ({ id, student, coach: "co", author, date: "2026-12-27", day, at });
+  const list = [n("a", "s1", "s1", "Pull", 1), n("b", "s1", "s1", "Pull", 3), n("c", "s1", "co", "Pull", 4), n("d", "s1", "s1", "Legs", 5), n("e", "s2", "s2", "Pull", 6)];
+  assert.equal(newestNote(list, "s1", "s1", "Pull").id, "b"); // the student's own, for the coach
+  assert.equal(newestNote(list, "s1", "", "Pull").id, "c"); // the coach's, for the student
+  assert.equal(newestNote(list, "s1", "s1", "Push"), null);
+  assert.equal(newestNote([], "s1", "", "Pull"), null);
 });

@@ -41,6 +41,11 @@ export function byThread(notes) {
   return out;
 }
 
+// The newest note `author` wrote to or about `student` on the workout called `day`: the one a notification is about.
+export const newestNote = (notes, student, author, day) => notes
+  .filter((n) => n.student === student && (author ? n.author === author : n.author === n.coach) && cleanDay(n.day) === cleanDay(day))
+  .sort((a, b) => b.at - a.at)[0] ?? null;
+
 // Written by the other person in the last 30 days and not read on this phone. Newest first.
 export function unread(notes, myId, seen, now) {
   const read = new Set(seen);

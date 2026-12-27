@@ -3,7 +3,7 @@
 // the saved copy after 1.5 s so a bad gym signal can't hang it. Proven on Yapp.
 // Only the page's own files and fonts pass through here. The client's logs never do, and neither
 // does anything to or from the Groups server: that's another address, and goes straight out.
-const CACHE = "coach-v18";
+const CACHE = "coach-v19";
 const SHELL = ["./", "./index.html", "./styles.css", "./logic.js", "./picture.js", "./weight.js", "./plans.js", "./planpages.js", "./market-logic.js", "./market.js", "./share-logic.js", "./coach-logic.js", "./coach.js", "./notes-logic.js", "./notes.js", "./config.js", "./social.js", "./groups.js", "./home-logic.js", "./home.js", "./push-logic.js", "./push.js", "./follow-logic.js", "./follow.js", "./app.js", "./plans/muscle-up.md", "./manifest.webmanifest", "./icon-180.png"];
 const TIMEOUT_MS = 1500;
 const FONT_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com"];
@@ -57,6 +57,14 @@ self.addEventListener("fetch", (e) => {
 const PATHS = ["home", "plan", "groups"]; // the same as push-logic.js, which a worker can't import
 const pathOf = (p) => (PATHS.includes(p) ? p : "home");
 const textOf = (v) => (typeof v === "string" ? v.trim() : "");
+const OPEN = "pathletics-open"; // where a tap is left for app.js, which reads the same name
+
+// Where a tap goes. A comment also says who wrote it and about which workout: the tag is "note" from
+// the coach and "note-<student id>" from a student, and the body is the workout's name.
+function targetOf(path, tag, body) {
+  const from = tag === "note" ? "coach" : tag.startsWith("note-") ? tag.slice(5) : "";
+  return from ? { path, from, day: body } : { path };
+}
 
 // Whatever arrives, something is shown: an iPhone takes the permission away from a silent push.
 self.addEventListener("push", (e) => {
@@ -68,20 +76,24 @@ self.addEventListener("push", (e) => {
     ...(tag ? { tag, renotify: true } : {}),
     icon: "./icon-180.png",
     badge: "./icon-180.png",
-    data: { path: pathOf(d?.path) },
+    data: targetOf(pathOf(d?.path), tag, textOf(d?.body)),
   }));
 });
 
-async function openAt(path) {
+async function openAt({ path, from, day }) {
+  const target = { path, ...(from ? { from, day } : {}), id: Date.now() };
+  // A sleeping app can miss the message, or open without the part after the #: it finds this instead.
+  try { await (await caches.open(OPEN)).put("./open", new Response(JSON.stringify(target))); } catch { /* the message is enough */ }
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   // Only a Pathletics window: other apps live on the same origin.
   const ours = windows.find((w) => w.url.startsWith(self.registration.scope));
-  if (!ours) return self.clients.openWindow(`./#${path}`);
+  if (!ours) return self.clients.openWindow(`./#${path}${from ? `/${encodeURIComponent(from)}/${encodeURIComponent(day ?? "")}` : ""}`);
   try { await ours.focus(); } catch { /* not allowed to: it still goes to the tab */ }
-  ours.postMessage({ type: "open", path });
+  ours.postMessage({ type: "open", ...target });
 }
 
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
-  e.waitUntil(openAt(pathOf(e.notification.data?.path)));
+  const d = e.notification.data;
+  e.waitUntil(openAt({ ...d, path: pathOf(d?.path) }));
 });

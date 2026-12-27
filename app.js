@@ -12,7 +12,7 @@ import { parseKg, setKg, lastKg, fmtKg } from "./weight.js";
 import { sessionsOfAny } from "./plans.js";
 import { progressChanged, progressOnOpen, refreshAssignments } from "./coach.js";
 import { initPush, pushClick, pushOnOpen, pushValue, pushSettingsHtml } from "./push.js";
-import { cleanPath } from "./push-logic.js";
+import { cleanTarget, targetFromHash } from "./push-logic.js";
 import {
   initPlans, ownPlans, planPageOpen, closePlanPage, planLabel, plansListHtml, planPageHtml, plansClick, plansInput, plansBlur,
 } from "./planpages.js";
@@ -26,10 +26,10 @@ import { AVATAR_PX, cropRect, cleanAvatar } from "./picture.js";
 import { activitySnapshot, skillSnapshot } from "./share-logic.js";
 import { cleanTier, progressSnapshot, cleanDay } from "./coach-logic.js";
 import {
-  initNotes, workoutNotesHtml, notesClick, notesSubmit, notesInput, notesToggle, notesBlur, notesTapAway, heldForTyping, freshNotes,
+  initNotes, workoutNotesHtml, notesClick, notesSubmit, notesInput, notesToggle, notesBlur, notesTapAway, heldForTyping, freshNotes, tappedNote, showNote,
 } from "./notes.js";
 import {
-  groupsOn, initGroups, groupsHtml, groupsClick, groupsSubmit, groupsInput, enterGroups,
+  groupsOn, initGroups, groupsHtml, groupsClick, groupsSubmit, groupsInput, enterGroups, openStudentNote,
   sharing, stopShare, startShare, shareHtml, accountHtml, accountValue, profileChanged, coachesHtml, sharingGroups,
 } from "./groups.js";
 
@@ -1178,13 +1178,18 @@ pagesEl.addEventListener("click", (e) => {
   if (page === "groups") enterGroups();
 });
 
-// A tap on a Home row or a notification: open that tab (Today shows the next workout).
-function goTo(p) {
+// Whatever is open on top of the tabs closes; what's typed in Today is saved.
+function closePages() {
   flush();
   stopShare();
   closePlanPage();
   closeMarket();
   closeFollow();
+}
+
+// A tap on a Home row or a notification: open that tab (Today shows the next workout).
+function goTo(p) {
+  closePages();
   if (p === "groups") { goGroups(); return; }
   page = p === "plan" || (p === "home" && homeTab) ? p : "today";
   viewing = null;
@@ -1216,14 +1221,36 @@ function openWorkout(date, day) {
   return true;
 }
 
-// A tapped notification: its tab, with what's new fetched now.
-function openFromPush(path) {
-  const to = cleanPath(path);
-  if (!to || (to === "groups" && !groupsOn)) return; // Groups loads fresh each time it opens
+// A tapped notification: its tab, with what's new fetched now, and for a comment that comment itself.
+let tapped = 0; // the last tap, which can arrive twice (see leftOpen)
+async function openFromPush(raw) {
+  const t = cleanTarget(raw);
+  if (!t || (t.path === "groups" && !groupsOn) || (raw.id && raw.id === tapped)) return;
+  tapped = raw.id || Date.now();
+  const mine = tapped;
   document.activeElement?.blur?.(); // a field being typed in keeps its text, and no longer holds the redraw
-  if (to === "home") freshNotes(true);
-  if (to === "plan") refreshAssignments(true);
-  goTo(to);
+  if (t.path === "groups" && t.from) {
+    closePages();
+    openStudentNote(t.from, t.day);
+    return;
+  }
+  const fresh = t.path === "home" ? freshNotes(true) : null;
+  if (t.path === "plan") refreshAssignments(true);
+  goTo(t.path); // Groups loads fresh each time it opens
+  if (!t.from || !(await fresh)) return;
+  const n = tappedNote(t.day);
+  // Only if he's still on Home. A workout that isn't on this phone stays a row there.
+  if (n && mine === tapped && page === "home" && !sharing() && openWorkout(n.date, n.day)) showNote(n);
+}
+
+// sw.js leaves each tap here too, for an app that was asleep or opened without the part after the #.
+async function leftOpen() {
+  try {
+    if (!(await caches.has("pathletics-open"))) return;
+    const t = await (await (await caches.open("pathletics-open")).match("./open"))?.json();
+    await caches.delete("pathletics-open");
+    if (t && Date.now() - t.id < 60000) openFromPush(t);
+  } catch { /* the message or the address does it */ }
 }
 
 // What groups.js needs from here: the drawing helpers, his name and picture, and where he is.
@@ -1319,6 +1346,7 @@ function checkRollover() {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { flush(); return; }
   checkRollover();
+  leftOpen();
   pushOnOpen();
   if (page === "home") freshNotes();
   else if (page === "plan" && !planPageOpen()) refreshAssignments();
@@ -1351,16 +1379,21 @@ async function start() {
   progressOnOpen();
   pushOnOpen();
   // Opened by a notification (sw.js puts the tab after the #). Any other # is left alone.
-  const path = cleanPath(location.hash.slice(1));
-  if (path) {
+  const target = targetFromHash(location.hash);
+  if (target) {
     history.replaceState(history.state, "", location.pathname + location.search);
-    openFromPush(path);
-  }
+    try { caches.delete("pathletics-open").catch(() => {}); } catch { /* no cache storage here */ }
+    openFromPush(target);
+  } else leftOpen();
 }
 
 start();
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
-  navigator.serviceWorker.addEventListener?.("message", (e) => { if (e.data?.type === "open") openFromPush(e.data.path); });
+  navigator.serviceWorker.addEventListener?.("message", (e) => {
+    if (e.data?.type !== "open") return;
+    openFromPush(e.data);
+    try { caches.delete("pathletics-open").catch(() => {}); } catch { /* no cache storage here */ }
+  });
 }

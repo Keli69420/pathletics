@@ -42,6 +42,24 @@ export function phoneState({ signedIn, hasSW, hasPush, hasNotification, permissi
 // The tab a notification opens, or "" for anything else.
 export const cleanPath = (path) => (PATHS.includes(path) ? path : "");
 
+// Where a tapped notification goes: { path, from, day }, or null. `from` is "coach" (a comment for him,
+// on Home) or a student's id (a comment for the coach, in Groups); without it just the tab opens.
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+export function cleanTarget(t) {
+  const path = cleanPath(t?.path);
+  if (!path) return null;
+  const day = typeof t.day === "string" ? t.day.trim().slice(0, 200) : "";
+  const fits = path === "home" ? t.from === "coach" : path === "groups" && typeof t.from === "string" && UUID.test(t.from);
+  return fits && day ? { path, from: t.from, day } : { path, from: "", day: "" };
+}
+
+// The same from the address: "#groups/<student id>/<workout>".
+export function targetFromHash(hash) {
+  const [path, from, day] = String(hash ?? "").replace(/^#/, "").split("/");
+  const text = (v) => { try { return decodeURIComponent(v ?? ""); } catch { return ""; } };
+  return cleanTarget({ path, from: text(from), day: text(day) });
+}
+
 // `saved` is what the server was last told, `next` what's true now.
 export const needsSave = (saved, next, now) => !saved
   || saved.user !== next.user || saved.endpoint !== next.endpoint || saved.key !== next.key

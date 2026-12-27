@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { keyBytes, bytesText, sameKey, isIos, phoneState, cleanPath, needsSave } from "../push-logic.js";
+import { keyBytes, bytesText, sameKey, isIos, phoneState, cleanPath, cleanTarget, targetFromHash, needsSave } from "../push-logic.js";
+
+const STUDENT = "7e570000-0000-4000-8000-00000000000a";
 
 /* ---------- the pure parts ---------- */
 
@@ -70,14 +72,16 @@ function worker(windows = []) {
     registration: { scope: SCOPE, showNotification: async (title, options) => { shown.push({ title, ...options }); } },
     clients: { matchAll: async () => windows, openWindow: async (url) => { opened.push(url); } },
   };
-  vm.runInNewContext(readFileSync(new URL("../sw.js", import.meta.url), "utf8"), { self });
+  let kept = null; // where the tap was left for the app
+  const caches = { open: async (name) => { assert.equal(name, "pathletics-open"); return { put: async (key, res) => { kept = JSON.parse(res.body); } }; } };
+  vm.runInNewContext(readFileSync(new URL("../sw.js", import.meta.url), "utf8"), { self, caches, Response: class { constructor(body) { this.body = body; } } });
   const fire = async (type, event) => {
     let wait;
     on[type]({ ...event, waitUntil: (p) => { wait = p; } });
     assert.ok(wait, `${type} didn't call waitUntil`);
     await wait;
   };
-  return { fire, shown, opened };
+  return { fire, shown, opened, left: () => kept };
 }
 const data = (value) => ({ json: () => (typeof value === "string" ? JSON.parse(value) : value) });
 const plain = (v) => JSON.parse(JSON.stringify(v)); // out of the vm's realm
@@ -86,6 +90,30 @@ test("push shows what arrived", async () => {
   const w = worker();
   await w.fire("push", { data: data({ title: "Sam", body: "Pull", tag: "t1", path: "plan" }) });
   assert.deepEqual(plain(w.shown[0]), { title: "Sam", body: "Pull", tag: "t1", renotify: true, icon: "./icon-180.png", badge: "./icon-180.png", data: { path: "plan" } });
+});
+
+test("a comment's notification remembers who wrote and about which workout", async () => {
+  const w = worker();
+  await w.fire("push", { data: data({ title: "Sam wrote to you", body: "Pull / A", tag: `note-${STUDENT}`, path: "groups" }) });
+  await w.fire("push", { data: data({ title: "Coach commented", body: "Pull", tag: "note", path: "home" }) });
+  assert.deepEqual(w.shown.map((n) => plain(n.data)), [{ path: "groups", from: STUDENT, day: "Pull / A" }, { path: "home", from: "coach", day: "Pull" }]);
+  for (const n of w.shown) await w.fire("notificationclick", { notification: { data: n.data, close() {} } });
+  assert.deepEqual(w.opened, [`./#groups/${STUDENT}/Pull%20%2F%20A`, "./#home/coach/Pull"]);
+  assert.deepEqual(w.opened.map((u) => targetFromHash(u.slice(2))), w.shown.map((n) => plain(n.data)));
+  assert.deepEqual({ ...w.left(), id: 0 }, { path: "home", from: "coach", day: "Pull", id: 0 });
+});
+
+test("where a tap goes: only what fits", () => {
+  const tab = (path) => ({ path, from: "", day: "" });
+  assert.deepEqual(cleanTarget({ path: "groups", from: STUDENT, day: " Pull " }), { path: "groups", from: STUDENT, day: "Pull" });
+  for (const from of [undefined, "", "coach", 7, "x&user_id=eq.1", `${STUDENT})`]) assert.deepEqual(cleanTarget({ path: "groups", from, day: "Pull" }), tab("groups"));
+  assert.deepEqual(cleanTarget({ path: "home", from: STUDENT, day: "Pull" }), tab("home"));
+  assert.deepEqual(cleanTarget({ path: "plan", from: "coach", day: "Pull" }), tab("plan"));
+  assert.deepEqual(cleanTarget({ path: "home", from: "coach" }), tab("home"));
+  for (const t of [null, undefined, {}, "home", { path: "elsewhere" }]) assert.equal(cleanTarget(t), null);
+  assert.deepEqual(targetFromHash("#home"), tab("home"));
+  assert.deepEqual(targetFromHash("#home/coach/%E0%A4%A"), tab("home"));
+  for (const h of ["", "#", "#other", undefined]) assert.equal(targetFromHash(h), null);
 });
 
 test("push always shows something", async () => {
@@ -106,7 +134,7 @@ test("push always shows something", async () => {
 const win = (url, log, focusFails = false) => ({
   url,
   focus: async () => { if (focusFails) throw new Error("no"); log.push(["focus", url]); },
-  postMessage: (m) => log.push(["post", url, plain(m)]),
+  postMessage: (m) => { const { id, ...rest } = plain(m); assert.ok(id > 0); log.push(["post", url, rest]); },
 });
 const click = (path) => ({ notification: { data: { path }, close() { this.closed = true; } } });
 

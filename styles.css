@@ -613,6 +613,10 @@ button.gname { background: none; border: 0; padding: 0; color: inherit; font: in
 .notesbox { padding: 14px 18px; }
 .wkout .notesbox { padding-top: 2px; }
 .nlist li + li { margin-top: 12px; }
+/* the comment a tapped notification was about, lit up for a moment */
+.nlist li { border-radius: 12px; }
+.nlist li.hit { animation: hit 2.4s ease-out; }
+@keyframes hit { 0%, 40% { background: rgba(190, 242, 100, .22); box-shadow: 0 0 0 8px rgba(190, 242, 100, .22); } 100% { background: transparent; box-shadow: 0 0 0 8px transparent; } }
 .nlist:not(:empty) + .nform { margin-top: 12px; }
 .nhead { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .nhead b { min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }

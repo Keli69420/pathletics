@@ -11,7 +11,7 @@ import {
 import { cleanAvatar } from "./picture.js";
 import { SOCIAL } from "./config.js";
 import { initCoach, coachView, coachMember, studentsOverview, studentsSeveral, coachGroupLoad, coachGroupClick, setSharing, sendProgress, studentLoad, studentHtml } from "./coach.js";
-import { clearNotes, heldForTyping, hasNotes } from "./notes.js";
+import { clearNotes, heldForTyping, hasNotes, tappedNote, openThread, showNote } from "./notes.js";
 import { pushSignedOut } from "./push.js";
 
 export const groupsOn = configured;
@@ -839,11 +839,7 @@ export async function groupsClick(act, btn) {
   if (act === "g-student") {
     const m = G.group?.members?.find((x) => x.id === id);
     if (!m) return;
-    G.student = { id: m.id, name: m.name };
-    G.view = "student";
-    ctx.render();
-    ctx.toTop();
-    studentLoad(m.id);
+    openStudent(m);
     return;
   }
   if (act === "g-studentback") { G.view = "group"; G.student = null; ctx.render(); ctx.toTop(); return; }
@@ -1010,6 +1006,52 @@ async function post(btn) {
   ctx.goGroups(true);
   if (g) openGroup(g);
   else { G.view = "home"; load(); }
+}
+
+function openStudent(m) {
+  G.student = { id: m.id, name: m.name };
+  G.view = "student";
+  ctx.render();
+  ctx.toTop();
+  return studentLoad(m.id);
+}
+
+// A tapped notification: the coach's page of the student who wrote, at their comment. It stops as soon
+// as he goes somewhere else meanwhile; without signal, or if they left, he stays in Groups.
+let jump = 0;
+export async function openStudentNote(student, day) {
+  const uid = me()?.id;
+  if (!uid) { ctx.goGroups(); return; }
+  const n = ++jump;
+  const at = (view) => n === jump && ctx.page() === "groups" && G.view === view;
+  if (!(G.view === "student" && G.student?.id === student && G.group?.owner)) {
+    G.note = "";
+    G.error = "";
+    G.view = "home";
+    ctx.goGroups(true);
+    let rows;
+    try {
+      rows = await rest(`group_members?select=user_id,role,group:groups(id,name,kind)&user_id=in.(${uid},${encodeURIComponent(student)})`);
+    } catch (e) {
+      if (at("home")) failed(e);
+      return;
+    }
+    if (!at("home")) return;
+    const theirs = new Set((rows || []).filter((r) => r.user_id === student).map((r) => r.group?.id));
+    const mine = (rows || []).find((r) => r.user_id === uid && r.role === "owner" && r.group?.kind === "coaching" && theirs.has(r.group.id));
+    if (!mine) { load(); return; }
+    await openGroup({ id: mine.group.id, name: mine.group.name, kind: "coaching", owner: true });
+    if (!at("group") || G.group?.id !== mine.group.id) return;
+  } else ctx.goGroups(true);
+  const m = G.group.members?.find((x) => x.id === student);
+  if (!m) return;
+  const loaded = await openStudent(m);
+  if (!loaded || !at("student") || G.student?.id !== student || heldForTyping()) return;
+  const note = tappedNote(day, student);
+  if (!note) return;
+  openThread(note);
+  ctx.render();
+  showNote(note);
 }
 
 // For follow.js: open a group he found (he is in it now). The members, and so his role, load with it.

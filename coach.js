@@ -556,7 +556,7 @@ const St = { id: "", snap: null, at: 0, error: "", seq: 0 };
 export async function studentLoad(id) {
   const n = ++St.seq;
   Object.assign(St, { id, snap: null, at: 0, error: "" });
-  loadStudentNotes(id); // on its own: draws again when they arrive
+  const notes = loadStudentNotes(id); // on its own: draws again when they arrive
   try {
     const rows = await rest(`progress?select=body,updated_at&user_id=eq.${encodeURIComponent(id)}`);
     if (n !== St.seq) return;
@@ -569,6 +569,7 @@ export async function studentLoad(id) {
     St.error = e?.said ? e.message : errText(e);
   }
   redraw();
+  return notes; // true once both are here
 }
 
 const dayText = (iso) => {

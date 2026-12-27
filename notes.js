@@ -4,7 +4,7 @@
 import { me, rest, rpc, errText } from "./social.js";
 import { refusal, timeAgo } from "./share-logic.js";
 import { cleanDay } from "./coach-logic.js";
-import { cleanNotes, cleanBody, threadKey, byThread, unread, addSeen, BODY_MAX } from "./notes-logic.js";
+import { cleanNotes, cleanBody, threadKey, byThread, unread, addSeen, newestNote, BODY_MAX } from "./notes-logic.js";
 
 let ctx = null; // from app.js: esc, armed, render
 export function initNotes(c) { ctx = c; }
@@ -53,7 +53,7 @@ function sync() {
 
 const same = (list) => JSON.stringify(list.map((n) => [n.id, n.body, n.name]).sort());
 
-// `inScope` says which held notes this answer replaces. Silent on failure.
+// `inScope` says which held notes this answer replaces. Silent on failure; true when it's up to date.
 async function load(filter, inScope, { gap = 0, still = () => true } = {}) {
   if (!sync() || Date.now() - (asked.get(filter) ?? 0) < gap) return;
   asked.set(filter, Date.now());
@@ -68,19 +68,20 @@ async function load(filter, inScope, { gap = 0, still = () => true } = {}) {
     const changed = same(next) !== same(notes);
     notes = next;
     if (changed && still()) ctx.render();
+    return true;
   } catch { /* shown next time */ }
 }
 
 // The student's own notes, at most once a minute.
 function refreshMine() {
   const id = sync();
-  if (id) load(`student=eq.${id}`, (n) => n.student === id, { gap: GAP_MS });
+  return id ? load(`student=eq.${id}`, (n) => n.student === id, { gap: GAP_MS }) : null;
 }
 // Past the minute, for a tap on a notification (`force`); or when the app comes back.
 export function freshNotes(force = false) {
   const id = sync();
   if (force) asked.delete(`student=eq.${id}`);
-  refreshMine();
+  return refreshMine();
 }
 // Everything he wrote or got as a coach: one request for a whole group's "New note" lines.
 export function loadCoachNotes(still) {
@@ -90,6 +91,25 @@ export function loadCoachNotes(still) {
 export function loadStudentNotes(student) {
   const id = sync();
   return load(`student=eq.${encodeURIComponent(student)}&coach=eq.${id}`, (n) => n.coach === id && n.student === student);
+}
+
+/* ---------- a tapped notification ---------- */
+
+// The note it's about, from what's been loaded: the coach's to him, or `student`'s to him as the coach.
+export function tappedNote(day, student = "") {
+  const id = sync();
+  return id ? newestNote(notes, student || id, student, day) : null;
+}
+// Its thread, open on the coach's page of that student from the next redraw.
+export const openThread = (n) => { openThreads.add(threadId(n.student, n.date, n.day)); };
+// Scroll to it and light it up for a moment, also when the page is redrawn meanwhile.
+const LIT_MS = 2400; // as long as .hit in styles.css
+let lit = { id: "", until: 0 };
+export function showNote(n) {
+  lit = { id: n.id, until: Date.now() + LIT_MS };
+  const li = document.querySelector(`.nlist li[data-note="${n.id}"]`);
+  li?.scrollIntoView({ block: "center" });
+  li?.classList.add("hit");
 }
 
 /* ---------- drawing ---------- */
@@ -108,7 +128,7 @@ function listHtml(list, name, shown) {
     : reported.has(n.id) ? `<button type="button" class="gact" disabled>Reported</button>`
     : `<button type="button" class="gact" data-act="n-report" data-id="${n.id}">Report</button>`);
   return list.map((n) => `
-    <li>
+    <li data-note="${n.id}"${n.id === lit.id && Date.now() < lit.until ? ` class="hit"` : ""}>
       <span class="nhead"><b>${esc(n.author === owner ? "You" : n.author === n.coach ? n.name : name || "Student")}</b><small>${esc(timeAgo(n.at, Date.now()))}</small>${action(n)}</span>
       <p class="nbody">${esc(n.body)}</p>
     </li>`).join("");
