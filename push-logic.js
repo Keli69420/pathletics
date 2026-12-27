@@ -60,6 +60,20 @@ export function targetFromHash(hash) {
   return cleanTarget({ path, from: text(from), day: text(day) });
 }
 
+// Which notification was tapped, when nobody says so? `noted` is what sw.js showed ({ path, from, day, tag,
+// id: when }), `tags` what the phone still lists. One that's gone was tapped, or swiped away: then he lands
+// on something new once, which is fine. → { gone, open }: the ones to forget, and the newest to open or null.
+const TAP_MS = 12 * 60 * 60 * 1000;
+export function goneNotes(noted, tags, now) {
+  // Just shown: the phone's list may not have it yet.
+  const gone = noted.filter((n) => n && !tags.includes(n.tag) && now - n.id > 1500);
+  const open = gone.filter((n) => now - n.id < TAP_MS).sort((a, b) => b.id - a.id)[0] ?? null;
+  return { gone, open };
+}
+
+// Is this what sw.js noted about a comment? (`day` is the workout's name there.)
+export const sameTarget = (a, b) => a?.path === b?.path && (a?.from ?? "") === (b?.from ?? "") && (a?.day ?? "") === (b?.day ?? "");
+
 // `saved` is what the server was last told, `next` what's true now.
 export const needsSave = (saved, next, now) => !saved
   || saved.user !== next.user || saved.endpoint !== next.endpoint || saved.key !== next.key

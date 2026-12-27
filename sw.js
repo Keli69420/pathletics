@@ -3,7 +3,7 @@
 // the saved copy after 1.5 s so a bad gym signal can't hang it. Proven on Yapp.
 // Only the page's own files and fonts pass through here. The client's logs never do, and neither
 // does anything to or from the Groups server: that's another address, and goes straight out.
-const CACHE = "coach-v20";
+const CACHE = "coach-v21";
 const SHELL = ["./", "./index.html", "./styles.css", "./logic.js", "./picture.js", "./weight.js", "./plans.js", "./planpages.js", "./market-logic.js", "./market.js", "./share-logic.js", "./coach-logic.js", "./coach.js", "./notes-logic.js", "./notes.js", "./config.js", "./social.js", "./groups.js", "./home-logic.js", "./home.js", "./push-logic.js", "./push.js", "./follow-logic.js", "./follow.js", "./app.js", "./plans/muscle-up.md", "./manifest.webmanifest", "./icon-180.png"];
 const TIMEOUT_MS = 1500;
 const FONT_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com"];
@@ -66,18 +66,30 @@ function targetOf(path, tag, body) {
   return from ? { path, from, day: body } : { path };
 }
 
+// An iPhone often opens the app on a tap without telling this file (WebKit bug 268797). So what's on
+// screen is noted here, and app.js sees by itself which one is gone from the list: that one was tapped.
+async function remember(tag, target) {
+  try {
+    const c = await caches.open(OPEN);
+    await c.put(`./shown/${encodeURIComponent(tag)}`, new Response(JSON.stringify({ ...target, tag, id: Date.now() })));
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const w of windows) if (w.url.startsWith(self.registration.scope)) w.postMessage({ type: "shown" });
+  } catch { /* the tap itself may still get through */ }
+}
+
 // Whatever arrives, something is shown: an iPhone takes the permission away from a silent push.
 self.addEventListener("push", (e) => {
   let d = null;
   try { d = e.data.json(); } catch { /* nothing, or not JSON */ }
   const tag = textOf(d?.tag);
+  const target = targetOf(pathOf(d?.path), tag, textOf(d?.body));
   e.waitUntil(self.registration.showNotification(textOf(d?.title) || "Pathletics", {
     body: textOf(d?.body) || "Something new for you",
     ...(tag ? { tag, renotify: true } : {}),
     icon: "./icon-180.png",
     badge: "./icon-180.png",
-    data: targetOf(pathOf(d?.path), tag, textOf(d?.body)),
-  }));
+    data: target,
+  }).then(() => (tag ? remember(tag, target) : null)));
 });
 
 async function openAt({ path, from, day }) {

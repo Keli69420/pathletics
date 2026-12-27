@@ -12,7 +12,7 @@ import { parseKg, setKg, lastKg, fmtKg } from "./weight.js";
 import { sessionsOfAny } from "./plans.js";
 import { progressChanged, progressOnOpen, refreshAssignments } from "./coach.js";
 import { initPush, pushClick, pushOnOpen, pushValue, pushSettingsHtml } from "./push.js";
-import { cleanTarget, targetFromHash } from "./push-logic.js";
+import { cleanTarget, targetFromHash, goneNotes, sameTarget } from "./push-logic.js";
 import {
   initPlans, ownPlans, planPageOpen, closePlanPage, planLabel, plansListHtml, planPageHtml, plansClick, plansInput, plansBlur,
 } from "./planpages.js";
@@ -1222,12 +1222,13 @@ function openWorkout(date, day) {
 }
 
 // A tapped notification: its tab, with what's new fetched now, and for a comment that comment itself.
-let tapped = 0; // the last tap, which can arrive twice (see leftOpen)
+let tapped = { n: 0, at: 0, t: null }; // the last tap, which can arrive two or three ways (see leftOpen)
 async function openFromPush(raw) {
   const t = cleanTarget(raw);
-  if (!t || (t.path === "groups" && !groupsOn) || (raw.id && raw.id === tapped)) return;
-  tapped = raw.id || Date.now();
-  const mine = tapped;
+  if (!t || (t.path === "groups" && !groupsOn)) return;
+  if (sameTarget(t, tapped.t) && Date.now() - tapped.at < 10000) return;
+  const mine = tapped.n + 1;
+  tapped = { n: mine, at: Date.now(), t };
   document.activeElement?.blur?.(); // a field being typed in keeps its text, and no longer holds the redraw
   if (t.path === "groups" && t.from) {
     closePages();
@@ -1240,25 +1241,59 @@ async function openFromPush(raw) {
   if (!t.from || !(await fresh)) return;
   const n = tappedNote(t.day);
   // Only if he's still on Home. A workout that isn't on this phone stays a row there.
-  if (n && mine === tapped && page === "home" && !sharing() && openWorkout(n.date, n.day)) showNote(n);
+  if (n && mine === tapped.n && page === "home" && !sharing() && openWorkout(n.date, n.day)) showNote(n);
 }
 
-// sw.js leaves each tap here too, for an app that was asleep or opened without the part after the #:
-// an iPhone always drops that part when the app was closed. The tap can be left a moment after the app
-// is up, so it looks a few times.
+// sw.js leaves each tap here too, for an app that was asleep or opened without the part after the #: an
+// iPhone drops that part when the app was closed. Often it doesn't even tell sw.js about the tap; then
+// the notification that's gone from the phone's list is the one. All of it can be a moment late, so it
+// looks a few times.
 const LOOKS_MS = [0, 300, 800, 1500, 3000, 5000];
+const BANNER_MS = [2, 4, 6, 8, 10, 12, 15].map((s) => s * 1000); // while one hangs over the open app
 let looks = [];
-function leftOpen() {
+function leftOpen(when = LOOKS_MS) {
   looks.forEach(clearTimeout);
-  looks = LOOKS_MS.map((ms) => setTimeout(takeLeft, ms));
+  looks = when.map((ms) => setTimeout(takeLeft, ms));
 }
 async function takeLeft() {
   try {
     if (!(await caches.has("pathletics-open"))) return;
-    const t = await (await (await caches.open("pathletics-open")).match("./open"))?.json();
-    await caches.delete("pathletics-open");
-    if (t && Date.now() - t.id < 60000) openFromPush(t);
+    const c = await caches.open("pathletics-open");
+    const t = await (await c.match("./open"))?.json();
+    if (t) {
+      await c.delete("./open");
+      if (Date.now() - t.id < 60000) { openFromPush(t); forgetShown(t); return; }
+    }
+    const noted = await shownNotes(c);
+    if (!noted.length) return;
+    const reg = await navigator.serviceWorker.getRegistration();
+    const tags = (await reg.getNotifications()).map((n) => n.tag);
+    const { gone, open } = goneNotes(noted, tags, Date.now());
+    await Promise.all(gone.map((n) => c.delete(n.key)));
+    if (open) openFromPush(open);
   } catch { /* the message or the address does it */ }
+}
+async function shownNotes(c) {
+  const keys = (await c.keys()).filter((k) => k.url.includes("/shown/"));
+  return Promise.all(keys.map(async (key) => ({ ...(await (await c.match(key))?.json()), key })));
+}
+// The tap came another way: what sw.js left about it isn't needed.
+async function dropTap(t) {
+  try { await (await caches.open("pathletics-open")).delete("./open"); } catch { /* no cache storage here */ }
+  forgetShown(t);
+}
+// Opened, or read in the app: that notification has nothing left to say.
+async function forgetShown(t) {
+  try {
+    if (!(await caches.has("pathletics-open"))) return;
+    const c = await caches.open("pathletics-open");
+    for (const n of await shownNotes(c)) {
+      if (!sameTarget(n, t)) continue;
+      await c.delete(n.key);
+      const reg = await navigator.serviceWorker.getRegistration();
+      for (const x of await reg.getNotifications({ tag: n.tag })) x.close();
+    }
+  } catch { /* it stays in the list */ }
 }
 
 // What groups.js needs from here: the drawing helpers, his name and picture, and where he is.
@@ -1294,7 +1329,7 @@ function goPlan() {
   render();
 }
 
-initNotes({ esc, armed, render });
+initNotes({ esc, armed, render, read: forgetShown });
 initPush({
   esc, myTier,
   // Only where notifications show, so a late answer never redraws a page being typed on.
@@ -1391,8 +1426,8 @@ async function start() {
   const target = targetFromHash(location.hash);
   if (target) {
     history.replaceState(history.state, "", location.pathname + location.search);
-    try { caches.delete("pathletics-open").catch(() => {}); } catch { /* no cache storage here */ }
     openFromPush(target);
+    dropTap(target);
   } else leftOpen();
 }
 
@@ -1410,8 +1445,9 @@ function newWorker() {
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").then(newWorker).catch(() => {});
   navigator.serviceWorker.addEventListener?.("message", (e) => {
+    if (e.data?.type === "shown") leftOpen(BANNER_MS);
     if (e.data?.type !== "open") return;
     openFromPush(e.data);
-    try { caches.delete("pathletics-open").catch(() => {}); } catch { /* no cache storage here */ }
+    dropTap(e.data);
   });
 }

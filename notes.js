@@ -19,6 +19,9 @@ function markSeen(ids) {
   const next = addSeen(seen, ids);
   if (next === seen) return;
   seen = next;
+  for (const n of notes) {
+    if (ids.includes(n.id)) ctx.read?.(n.author === n.coach ? { path: "home", from: "coach", day: n.day } : { path: "groups", from: n.student, day: n.day });
+  }
   try { localStorage.setItem(SEEN_KEY, JSON.stringify(seen)); } catch { /* read until reload */ }
 }
 

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { keyBytes, bytesText, sameKey, isIos, phoneState, cleanPath, cleanTarget, targetFromHash, needsSave } from "../push-logic.js";
+import { keyBytes, bytesText, sameKey, isIos, phoneState, cleanPath, cleanTarget, targetFromHash, needsSave, goneNotes, sameTarget } from "../push-logic.js";
 
 const STUDENT = "7e570000-0000-4000-8000-00000000000a";
 
@@ -73,15 +73,16 @@ function worker(windows = []) {
     clients: { matchAll: async () => windows, openWindow: async (url) => { opened.push(url); } },
   };
   let kept = null; // where the tap was left for the app
-  const caches = { open: async (name) => { assert.equal(name, "pathletics-open"); return { put: async (key, res) => { kept = JSON.parse(res.body); } }; } };
-  vm.runInNewContext(readFileSync(new URL("../sw.js", import.meta.url), "utf8"), { self, caches, Response: class { constructor(body) { this.body = body; } } });
+  const noted = {}; // what was put on screen
+  const caches = { open: async (name) => { assert.equal(name, "pathletics-open"); return { put: async (key, res) => { if (key === "./open") kept = JSON.parse(res.body); else noted[key] = JSON.parse(res.body); } }; } };
+  vm.runInNewContext(readFileSync(new URL("../sw.js", import.meta.url), "utf8"), { self, caches, encodeURIComponent, Response: class { constructor(body) { this.body = body; } } });
   const fire = async (type, event) => {
     let wait;
     on[type]({ ...event, waitUntil: (p) => { wait = p; } });
     assert.ok(wait, `${type} didn't call waitUntil`);
     await wait;
   };
-  return { fire, shown, opened, left: () => kept };
+  return { fire, shown, noted, opened, left: () => kept };
 }
 const data = (value) => ({ json: () => (typeof value === "string" ? JSON.parse(value) : value) });
 const plain = (v) => JSON.parse(JSON.stringify(v)); // out of the vm's realm
@@ -114,6 +115,33 @@ test("where a tap goes: only what fits", () => {
   assert.deepEqual(targetFromHash("#home"), tab("home"));
   assert.deepEqual(targetFromHash("#home/coach/%E0%A4%A"), tab("home"));
   for (const h of ["", "#", "#other", undefined]) assert.equal(targetFromHash(h), null);
+});
+
+test("what's on screen is noted for the app, which is told when it's open", async () => {
+  const told = [];
+  const w = worker([{ url: `${SCOPE}?x`, postMessage: (m) => told.push(plain(m)) }, { url: "https://example.test/other/", postMessage: () => assert.fail("another app") }]);
+  await w.fire("push", { data: data({ title: "Sam", body: "Pull", tag: `note-${STUDENT}`, path: "groups" }) });
+  await w.fire("push", { data: data({ title: "no tag", path: "groups" }) });
+  assert.deepEqual(Object.keys(w.noted), [`./shown/note-${STUDENT}`]);
+  const n = w.noted[`./shown/note-${STUDENT}`];
+  assert.ok(Date.now() - n.id < 5000);
+  assert.deepEqual({ ...n, id: 0 }, { path: "groups", from: STUDENT, day: "Pull", tag: `note-${STUDENT}`, id: 0 });
+  assert.deepEqual(told, [{ type: "shown" }]);
+});
+
+test("the notification that's gone from the list was tapped", () => {
+  const now = 1e12, h = 3600000;
+  const note = (tag, ago) => ({ path: "home", tag, id: now - ago });
+  const a = note("a", h), b = note("b", 2 * h), old = note("c", 13 * h), fresh = note("d", 1000);
+  assert.deepEqual(goneNotes([a, b], ["a", "b"], now), { gone: [], open: null });
+  assert.deepEqual(goneNotes([a, b], ["a"], now), { gone: [b], open: b });
+  assert.deepEqual(goneNotes([b, a, old], [], now), { gone: [b, a, old], open: a });
+  assert.deepEqual(goneNotes([old], [], now), { gone: [old], open: null });
+  assert.deepEqual(goneNotes([fresh], [], now), { gone: [], open: null });
+  assert.deepEqual(goneNotes([], [], now), { gone: [], open: null });
+  assert.equal(sameTarget({ path: "plan" }, { path: "plan", from: "", day: "" }), true);
+  assert.equal(sameTarget({ path: "home", from: "coach", day: "A" }, { path: "home", from: "coach", day: "B" }), false);
+  assert.equal(sameTarget({ path: "home" }, null), false);
 });
 
 test("push always shows something", async () => {
