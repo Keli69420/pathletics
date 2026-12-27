@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cleanTier, limitsFor, countPlans, planBlock, limitText, groupBlock, cleanAssignment, assignedPlan, mergePlan, needsUpdate, progressSnapshot, cleanProgress, studentSummary, sortStudents, lastWorkoutText, localDay, shiftWeeks } from "../coach-logic.js";
+import { cleanTier, limitsFor, countPlans, planBlock, limitText, groupBlock, cleanAssignment, assignedPlan, mergePlan, needsUpdate, matchAssignments, progressSnapshot, cleanProgress, studentSummary, sortStudents, lastWorkoutText, localDay, shiftWeeks } from "../coach-logic.js";
 import { newPlan, copyPlan, cleanPlan, sessionsOfAny, toProgramPlan } from "../plans.js";
 
 const built = (n) => Array.from({ length: n }, (_, i) => ({ id: `b${i}` }));
@@ -461,4 +461,81 @@ test("a workout this week from a deleted plan is never 'quiet' or 'none yet'", (
     const quiet = { last: "2026-12-10", daysSince: 17, week: 0, quiet: true };
     assert.deepEqual(sortStudents([{ name: "A", shares: true, summary: s }, { name: "B", shares: true, summary: quiet }]).map((x) => x.name), ["B", "A"]);
   }
+});
+
+/* ---------- which saved plan an assignment is about ---------- */
+
+const vday = (id, title, name, reps = 8) => ({ id, title, items: [{ name, sets: 3, amount: reps }] });
+const vrow = (rowId, planId, days, at = "2026-11-10T00:00:00Z") => cleanAssignment(row({ id: U(rowId) }, {
+  id: U(planId), updated_at: at, body: { weeks: [{ id: "wbase001", title: "W1", days }] },
+}));
+const BASE = [vday("dpush001", "Push", "Dip"), vday("dpull001", "Pull", "Row")];
+const CHANGED = [vday("dpush001", "Push", "Ring dip"), vday("dpull001", "Pull", "Row"), vday("dlegs001", "Legs", "Squat")];
+
+test("matchAssignments: same plan, and nothing for an unrelated one", () => {
+  const local = assignedPlan(vrow(1, 3, BASE));
+  assert.deepEqual([...matchAssignments([local], [vrow(1, 3, BASE)])], [[U(1), { plan: local.id, kind: "same" }]]);
+  assert.deepEqual([...matchAssignments([local], [vrow(9, 3, BASE)])], [[U(9), { plan: local.id, kind: "same" }]]);
+  assert.equal(matchAssignments([local], [vrow(1, 4, [vday("dother01", "Other", "Plank")])]).size, 0);
+  assert.equal(matchAssignments([newPlan()], [vrow(1, 3, BASE)]).size, 0, "only assigned plans are matched");
+  assert.equal(matchAssignments([], null).size, 0);
+});
+
+test("matchAssignments: a version, also under another assignment row", () => {
+  const local = assignedPlan(vrow(1, 3, BASE));
+  assert.deepEqual(matchAssignments([local], [vrow(1, 5, CHANGED)]).get(U(1)), { plan: local.id, kind: "version" });
+  assert.deepEqual(matchAssignments([local], [vrow(9, 5, CHANGED)]).get(U(9)), { plan: local.id, kind: "version" });
+});
+
+test("matchAssignments prefers the plan under the same row, then the most shared workouts", () => {
+  const one = assignedPlan(vrow(1, 3, [BASE[0]]));
+  const two = assignedPlan(vrow(2, 4, BASE));
+  assert.equal(matchAssignments([one, two], [vrow(9, 5, CHANGED)]).get(U(9)).plan, two.id);
+  assert.equal(matchAssignments([one, two], [vrow(1, 5, CHANGED)]).get(U(1)).plan, one.id);
+});
+
+test("matchAssignments: the base in one group, the version in another: the version is a new plan", () => {
+  const local = assignedPlan(vrow(1, 3, BASE));
+  const m = matchAssignments([local], [vrow(2, 5, CHANGED), vrow(1, 3, BASE)]);
+  assert.deepEqual([...m], [[U(1), { plan: local.id, kind: "same" }]]);
+});
+
+test("matchAssignments never throws on a malformed body", () => {
+  const local = assignedPlan(vrow(1, 3, BASE));
+  for (const body of [null, "x", {}, { weeks: "x" }, { weeks: [null, 3, { days: "no" }, { days: [null, 5, { id: 7 }] }] }]) {
+    const r = { id: U(1), plan: { id: U(8), at: 0, body } };
+    assert.equal(matchAssignments([local], [r]).size, 0);
+  }
+  assert.equal(matchAssignments([{ asg: local.asg }], [vrow(1, 5, CHANGED)]).size, 0);
+});
+
+test("round trip: base saved, adjusted version comes as an update, and back to the base again", () => {
+  const base = vrow(1, 3, BASE);
+  const local = assignedPlan(base);
+  const logged = local.weeks[0].days.map((d) => d.id);
+
+  // The coach's version is made from the server's body, ids and all.
+  const made = cleanPlan({ title: "Plan", weeks: base.plan.body.weeks });
+  made.weeks[0].days[0].items[0].name = "Ring dip";
+  made.weeks[0].days.push({ id: "dlegs001", title: "Legs", items: [{ name: "Squat", sets: 3, amount: 5, unit: "reps", note: "" }] });
+  const version = cleanAssignment(row({ id: U(1) }, { id: U(5), updated_at: "2026-11-09T00:00:00Z", body: { weeks: made.weeks } }));
+
+  const step = (from, r, kind) => {
+    assert.deepEqual(matchAssignments([from], [r]).get(r.id), { plan: from.id, kind });
+    const merged = mergePlan(from, assignedPlan(r));
+    merged.asg.id = r.id;
+    assert.equal(merged.id, local.id);
+    assert.equal(merged.asg.plan, r.plan.id);
+    assert.equal(matchAssignments([merged], [r]).get(r.id).kind, "same");
+    assert.equal(needsUpdate(merged, r), false, "nothing left to update");
+    return merged;
+  };
+  const adjusted = step(local, version, "version");
+  assert.deepEqual(adjusted.weeks[0].days.slice(0, 2).map((d) => d.id), logged);
+  assert.equal(adjusted.weeks[0].days[0].items[0].name, "Ring dip");
+  assert.equal(adjusted.weeks[0].days.length, 3);
+
+  const back = step(adjusted, base, "version"); // older than the version, still offered
+  assert.deepEqual(back.weeks[0].days.map((d) => d.id), logged);
+  assert.equal(back.weeks[0].days[0].items[0].name, "Dip");
 });

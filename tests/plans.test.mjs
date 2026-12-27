@@ -197,3 +197,26 @@ test("cleanPlan keeps a valid from when not fresh, drops it when fresh or malfor
   assert.equal(adopted.weeks[0].from, "wsrc1234");
   assert.notEqual(adopted.weeks[0].id, "wsrc1234");
 });
+
+const FOR = { id: "00000000-0000-4000-8000-00000000000a", name: "Sam", group: "00000000-0000-4000-8000-00000000000b", base: "00000000-0000-4000-8000-00000000000c" };
+
+test("a version for one student keeps `for`; a copy doesn't, and a bad one is dropped", () => {
+  const base = sample();
+  assert.deepEqual(cleanPlan({ ...base, for: FOR }).for, FOR);
+  assert.deepEqual(cleanPlans({ plans: [{ ...base, for: FOR }] }).plans[0].for, FOR);
+  assert.equal(cleanPlan({ ...base, for: { ...FOR, name: "x".repeat(99) } }).for.name.length, LIMITS.name);
+  assert.equal(cleanPlan({ ...base, for: { ...FOR, name: "  " } }).for.name, "Student");
+  assert.equal(cleanPlan({ ...base, for: FOR }, { fresh: true }).for, undefined);
+  assert.equal(copyPlan({ ...base, for: FOR }).for, undefined);
+  for (const bad of [{ ...FOR, id: "nope" }, { ...FOR, group: 5 }, { ...FOR, base: "-".repeat(36) }, { id: FOR.id }, "x", null, [FOR]]) {
+    assert.equal(cleanPlan({ ...base, for: bad }).for, undefined);
+  }
+});
+
+test("a version made from the server's body keeps every week and workout id; only the plan id is new", () => {
+  const base = sample();
+  const body = JSON.parse(JSON.stringify({ weeks: base.weeks }));
+  const v = cleanPlan({ title: base.title, weeks: body.weeks, for: FOR });
+  assert.notEqual(v.id, base.id);
+  assert.deepEqual(v.weeks, base.weeks, "same ids, and no `from`");
+});

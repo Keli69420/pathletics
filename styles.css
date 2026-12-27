@@ -582,6 +582,11 @@ button.gname { background: none; border: 0; padding: 0; color: inherit; font: in
 .mset .gact:first-of-type { margin-left: auto; }
 .gleave { margin-top: 14px; text-align: center; }
 
+/* One plan for several students, and a plan's version for one student. */
+.gsevopen { display: block; margin: 12px auto 0; }
+.gsev .row:disabled { opacity: .5; }
+.forblock { margin-top: 16px; }
+
 /* ---------- Home ---------- */
 
 .home .big svg { align-self: center; margin-right: 6px; color: var(--hue-ink); }

@@ -10,7 +10,7 @@ import {
 } from "./plans.js";
 import { planBlock, limitText } from "./coach-logic.js";
 import { registerPlans, findRowHtml, shareBlockHtml, planDeleted } from "./market.js";
-import { initCoach, registerCoachPlans, refreshAssignments, incomingHtml, updateReady, assignedBlockHtml, coachClick } from "./coach.js";
+import { initCoach, registerCoachPlans, refreshAssignments, incomingHtml, updateReady, assignedBlockHtml, forBlockHtml, coachClick } from "./coach.js";
 
 // Raised when this file gains something app.js or market.js need from it (2: shared plans).
 // app.js checks it, like LOGIC_V, so a copy saved by an older version is reloaded, not half-used.
@@ -77,6 +77,22 @@ const api = {
     ctx.render();
     ctx.toTop();
   },
+  // Why one more plan of his own can't be added, or "".
+  room() {
+    if (store.plans.length >= LIMITS.plans) return `You have ${LIMITS.plans} plans, the most the app keeps. Delete one first.`;
+    return blocked("built");
+  },
+  // Straight into the builder, like tapping Edit.
+  openEdit(id) {
+    const plan = store.plans.find((p) => p.id === id);
+    if (!plan) return;
+    P.open = id;
+    P.note = "";
+    P.before = JSON.stringify(plan);
+    P.edit = true;
+    ctx.render();
+    ctx.toTop();
+  },
   // Swaps a plan for a new version of it (the coach's update). False when it isn't there.
   replace(id, plan) {
     const i = store.plans.findIndex((p) => p.id === id);
@@ -132,9 +148,12 @@ export function plansListHtml(heading = "Your plans") {
       ${RIGHT}
     </button></li>`;
   setTimeout(refreshAssignments, 0); // signed in: asks for plans a coach gave him (at most every 30 s)
+  // A coach's versions for one student have a card of their own.
+  const single = store.plans.filter((p) => p.for)
+    .map((p) => row(p.id, planLabel(p.id), `For ${p.for.name}${!p.pub ? " · not sent yet" : p.stale ? " · changes not sent" : ""}`));
   const rows = [
     ...ctx.filePlans().map((p) => row(p.id, planLabel(p.id), fileSummary(p))),
-    ...store.plans.map((p) => row(p.id, planLabel(p.id), (p.by ? `${planSummary(p)} · by ${p.by}` : planSummary(p)) + (updateReady(p) ? " · update ready" : ""))),
+    ...store.plans.filter((p) => !p.for).map((p) => row(p.id, planLabel(p.id), (p.by ? `${planSummary(p)} · by ${p.by}` : planSummary(p)) + (updateReady(p) ? " · update ready" : ""))),
   ];
   const full = store.plans.length >= LIMITS.plans;
   const limit = P.limit;
@@ -148,7 +167,8 @@ export function plansListHtml(heading = "Your plans") {
       ${findRowHtml()}
     </ul>
     ${limit ? `<p class="formerr" role="alert">${esc(limit)}</p>` : ""}
-    ${full ? `<p class="foot">That's ${LIMITS.plans} plans, the most the app keeps. Delete one to make room.</p>` : ""}`;
+    ${full ? `<p class="foot">That's ${LIMITS.plans} plans, the most the app keeps. Delete one to make room.</p>` : ""}
+    ${single.length ? `<h2 class="sect">For one student</h2><ul class="card rows">${single.join("")}</ul>` : ""}`;
 }
 
 /* ---------- one plan's page ---------- */
@@ -172,13 +192,13 @@ export function planPageHtml() {
     <section class="planpage">
       <button type="button" class="back" data-act="p-back">${LEFT}<span>Plan</span></button>
       <header class="head">
-        <p class="eyebrow">${own ? (own.asg ? `From your coach · ${esc(own.asg.coach)}` : own.by ? `By ${esc(own.by)}` : "Your plan") : "From your coach"}</p>
+        <p class="eyebrow">${own?.for ? `For ${esc(own.for.name)}` : own ? (own.asg ? `From your coach · ${esc(own.asg.coach)}` : own.by ? `By ${esc(own.by)}` : "Your plan") : "From your coach"}</p>
         <h2 class="title">${esc(planLabel(P.open))}</h2>
         <p class="psum">${esc(own ? planSummary(own) : fileSummary(file))}</p>
       </header>
       ${warn ? `<p class="formerr" role="alert">${esc(warn)}</p>` : ""}
       ${note ? `<p class="gnote" role="status">${esc(note)}</p>` : ""}
-      ${isCurrent ? `<p class="gnote">This is the plan you're on.</p>`
+      ${own?.for ? "" : isCurrent ? `<p class="gnote">This is the plan you're on.</p>`
         : `<button type="button" class="cta" data-act="p-use"${missing ? " disabled" : ""}>Use this plan</button>
            ${missing ? `<p class="foot">${esc(missing)}</p>` : `<p class="foot">Everything you've logged stays, and you can switch back any time.</p>`}`}
       <div class="pacts">
@@ -186,7 +206,8 @@ export function planPageHtml() {
         <button type="button" class="ghostbtn plain" data-act="p-copy">${own ? "Duplicate" : "Copy to change it"}</button>
       </div>
       ${own?.asg ? assignedBlockHtml(own) : ""}
-      ${own && !missing && !own.asg ? (own.by
+      ${own?.for ? forBlockHtml(own) : ""}
+      ${own && !missing && !own.asg && !own.for ? (own.by
         // Someone else's plan, saved: his to use and change, not to hand on under his name.
         ? `<p class="foot">Saved from ${esc(own.by)}. To share a version of your own, duplicate it first.</p>`
         : shareBlockHtml(own)) : ""}
@@ -238,6 +259,7 @@ function builderHtml(plan) {
       <div class="card group">
         <label class="grow"><span>Name</span><input data-pf="title" type="text" maxlength="${LIMITS.title}" autocomplete="off" autocapitalize="sentences" placeholder="My plan" value="${esc(plan.title)}"></label>
       </div>
+      ${plan.for ? `<p class="foot">Only ${esc(plan.for.name)} gets this version. Tap Done, then send it.</p>` : ""}
       <p class="foot">Sets × reps for each exercise. Tap <b>reps</b> to switch to seconds; leave the number empty for "as many as you can".</p>
       ${plan.weeks.map((w) => `
         <div class="pweek">
@@ -258,6 +280,13 @@ function builderHtml(plan) {
 
 /* ---------- typing and tapping ---------- */
 
+// Saves a change made in the builder. A version already sent to a student is behind from the first
+// change, so it's marked at once: they may leave the builder without tapping Done.
+function edited(plan) {
+  if (plan.for && plan.pub) plan.stale = true;
+  return save();
+}
+
 // True when the field was one of the builder's.
 export function plansInput(el) {
   const f = el.dataset.pf;
@@ -267,7 +296,7 @@ export function plansInput(el) {
   else if (f === "week") { const w = findWeek(plan, el.dataset.w); if (w) w.title = el.value.slice(0, LIMITS.title); }
   else if (f === "day") { const d = findDay(plan, el.dataset.d); if (d) d.title = el.value.slice(0, LIMITS.title); }
   else setItemField(plan, el.dataset.d, Number(el.dataset.i), f, el.value);
-  save();
+  edited(plan);
   return true;
 }
 
@@ -285,7 +314,7 @@ function redraw(focus) {
 }
 
 export function plansClick(act, btn) {
-  if (act.startsWith("p-asg")) { coachClick(act, btn); return; }
+  if (act.startsWith("p-asg") || act === "p-for-send") { coachClick(act, btn); return; }
   const plan = mine(P.open);
   if (act === "p-open") {
     P.open = btn.dataset.plan;
@@ -324,7 +353,7 @@ export function plansClick(act, btn) {
     ctx.render();
     ctx.toTop();
   } else if (act === "p-use") {
-    if (!ctx.usePlan(P.open)) return;
+    if (plan?.for || !ctx.usePlan(P.open)) return; // a student's version isn't his to train
     closePlanPage();
     ctx.render();
     ctx.toTop();
@@ -346,7 +375,7 @@ export function plansClick(act, btn) {
     ctx.render();
     ctx.toTop();
   } else if (act === "p-delete") {
-    if (!ctx.armed(btn, plan.pub ? "Tap again: its shared copy goes too" : "Tap again to delete")) return;
+    if (!ctx.armed(btn, plan.pub ? (plan.for ? "Tap again: the sent copy goes too" : "Tap again: its shared copy goes too") : "Tap again to delete")) return;
     planDeleted(plan);
     store.plans = store.plans.filter((p) => p !== plan);
     save();
@@ -356,26 +385,26 @@ export function plansClick(act, btn) {
     ctx.toTop();
   } else if (act === "p-addweek") {
     const w = addWeek(plan);
-    save();
+    edited(plan);
     redraw(w && `[data-pf="week"][data-w="${w.id}"]`);
   } else if (act === "p-copyweek") {
     const w = copyWeek(plan, btn.dataset.w);
-    save();
+    edited(plan);
     redraw(w && `[data-pf="week"][data-w="${w.id}"]`);
   } else if (act === "p-addday") {
     const d = addDay(plan, btn.dataset.w);
-    save();
+    edited(plan);
     redraw(d && `[data-pf="day"][data-d="${d.id}"]`);
   } else if (act === "p-additem") {
     const d = findDay(plan, btn.dataset.d);
     addItem(plan, btn.dataset.d);
-    save();
+    edited(plan);
     redraw(d && `[data-pf="name"][data-d="${d.id}"][data-i="${d.items.length - 1}"]`);
   } else if (act === "p-unit") {
     const it = findDay(plan, btn.dataset.d)?.items[Number(btn.dataset.i)];
     if (!it) return;
     setItemField(plan, btn.dataset.d, Number(btn.dataset.i), "unit", it.unit === "sec" ? "reps" : "sec");
-    save();
+    edited(plan);
     btn.textContent = it.unit === "sec" ? "sec" : "reps";
     btn.setAttribute("aria-label", `Counted in ${it.unit === "sec" ? "seconds" : "reps"}. Tap to change.`);
   } else if (act === "p-rmitem") {
@@ -383,19 +412,19 @@ export function plansClick(act, btn) {
     const it = findDay(plan, btn.dataset.d)?.items[Number(btn.dataset.i)];
     if (it?.name.trim() && !ctx.armed(btn, "Tap again")) return;
     removeItem(plan, btn.dataset.d, Number(btn.dataset.i));
-    save();
+    edited(plan);
     redraw();
   } else if (act === "p-rmday") {
     const d = findDay(plan, btn.dataset.d);
     if (d?.items.some((it) => it.name.trim()) && !ctx.armed(btn, "Tap again")) return;
     removeDay(plan, btn.dataset.d);
-    save();
+    edited(plan);
     redraw();
   } else if (act === "p-rmweek") {
     const w = findWeek(plan, btn.dataset.w);
     if (w?.days.some((d) => d.items.some((it) => it.name.trim())) && !ctx.armed(btn, "Tap again")) return;
     removeWeek(plan, btn.dataset.w);
-    save();
+    edited(plan);
     redraw();
   }
 }

@@ -1,15 +1,16 @@
 // A coach gives a student a plan (Keli, 19 Nov). Two sides, both drawn into pages other files own:
 //  - the coach's: in a coaching group, "Assign a plan" on each member, and "Plan: <title>" once done;
+//    one plan for several students at once; and a version of a plan that only one student gets;
 //  - the student's: assigned plans waiting at the top of "Your plans", and "Update plan" when the
 //    coach has changed the one he's on.
 // The pure parts are in coach-logic.js (tested). The server rules are in supabase/migrations.
 
 import { me, rest, rpc, errText } from "./social.js";
-import { cleanAssignment, assignedPlan, mergePlan, needsUpdate, cleanProgress,
+import { cleanAssignment, assignedPlan, mergePlan, needsUpdate, matchAssignments, cleanProgress,
   studentSummary, sortStudents, lastWorkoutText, localDay, shiftWeeks } from "./coach-logic.js";
 import { fmtSet } from "./weight.js";
 import { timeAgo } from "./share-logic.js";
-import { checkPlan } from "./plans.js";
+import { checkPlan, cleanPlan, LIMITS } from "./plans.js";
 import { sendUp } from "./market.js";
 import { loadCoachNotes, loadStudentNotes, hasUnread, coachThread, otherThreads } from "./notes.js";
 import { threadKey } from "./notes-logic.js";
@@ -19,16 +20,17 @@ let ctx = {};
 export function initCoach(c) { ctx = { ...ctx, ...c }; }
 const esc = (s) => ctx.esc(s);
 
-let plans = null; // from planpages.js: all(), get(id), add(plan), replace(id, plan)
+let plans = null; // from planpages.js: all(), get(id), add(plan), patch(id, fields), replace(id, plan), room(), openEdit(id)
 export function registerCoachPlans(p) { plans = p; }
 
 const redraw = () => ctx.render?.();
 
 /* ---------- the coach's side: members of a coaching group ---------- */
 
-// Which plan each member has: student id → title. picking: the member whose picker is open.
+// Which plan each member has: student id → { plan: server id, title }. picking: the member whose picker is open.
+// sev: the "assign to several" panel while it's open. done: what it did, shown once.
 // seen: sharing student id → their progress row (null: nothing uploaded); null until it has loaded.
-const C = { group: "", by: new Map(), seen: null, picking: "", busy: "", error: "", seq: 0 };
+const C = { group: "", by: new Map(), seen: null, picking: "", busy: "", error: "", sev: null, done: "", seq: 0 };
 
 // A coaching group seen by its owner with the coach account.
 export const coachView = (group) => Boolean(group?.owner && group.kind === "coaching" && (ctx.myTier?.() ?? "free") === "coach");
@@ -38,7 +40,7 @@ export const coachView = (group) => Boolean(group?.owner && group.kind === "coac
 export async function coachGroupLoad(groupId, shareIds = []) {
   if (!me()) return;
   const n = ++C.seq;
-  if (C.group !== groupId) { C.group = groupId; C.by = new Map(); C.seen = null; C.picking = ""; C.error = ""; }
+  if (C.group !== groupId) { C.group = groupId; C.by = new Map(); C.seen = null; C.picking = ""; C.error = ""; C.sev = null; C.done = ""; }
   await Promise.all([loadAssigned(groupId, n), loadOverview([...shareIds].filter(Boolean), n), loadCoachNotes(() => n === C.seq)]);
 }
 
@@ -46,7 +48,7 @@ async function loadAssigned(groupId, n) {
   try {
     const rows = await rest(`assignments?select=student,plan:plans(id,title)&group_id=eq.${groupId}`);
     if (n !== C.seq) return;
-    C.by = new Map((Array.isArray(rows) ? rows : []).filter((r) => r?.student && r.plan?.title).map((r) => [r.student, String(r.plan.title)]));
+    C.by = new Map((Array.isArray(rows) ? rows : []).filter((r) => r?.student && r.plan?.title).map((r) => [r.student, { plan: r.plan.id, title: String(r.plan.title) }]));
     redraw();
   } catch { /* the rows just show no plan */ }
 }
@@ -93,31 +95,236 @@ export function studentsOverview(groupId, students, shares) {
   return { line, list: list.map((x) => ({ m: x.m, shares: x.shares, lines: lines(x) })) };
 }
 
-// His own built plans that have something in them: not saved ones, not ones a coach gave him.
-const assignable = () => (plans?.all() ?? []).filter((p) => !p.by && !p.src && !p.asg && !checkPlan(p));
+// His own built plans that have something in them: not saved ones, not ones a coach gave him,
+// and not a version that belongs to one student.
+const assignable = () => (plans?.all() ?? []).filter((p) => !p.by && !p.src && !p.asg && !p.for && !checkPlan(p));
+
+const NO_PLANS = `<p class="empty">You have no plan of your own to assign yet. Build one on the Plan tab.</p>`;
+const titleOf = (plan) => plan.title.trim() || "My plan";
+const why = (e) => (e?.said ? e.message : errText(e));
+
+// The plan's id on the server, sending it up if it never was. Edits not shared yet (stale) are not
+// published by assigning. Two assigns at once share one upload, so there's never a second copy.
+const goingUp = new Map();
+function onServer(plan) {
+  if (plan.pub) return Promise.resolve(plan.pub);
+  if (!goingUp.has(plan.id)) goingUp.set(plan.id, sendUp(plan).finally(() => goingUp.delete(plan.id)));
+  return goingUp.get(plan.id);
+}
+
+// True when the plan a student has is a version made for them.
+const adjusted = (student) => {
+  const has = C.by.get(student);
+  return Boolean(has && plans?.all().some((p) => p.for?.id === student && p.pub === has.plan));
+};
+
+// His version of this assigned plan for this student, if it's on this phone: the one they have, or one
+// made from theirs that hasn't reached them yet (never sent, or the assigning failed).
+function versionFor(student, group, assigned) {
+  const own = plans.all().filter((p) => p.for?.id === student && p.for.group === group);
+  return own.find((p) => p.pub === assigned) ?? own.find((p) => (!p.pub || p.stale) && p.for.base === assigned) ?? null;
+}
 
 // For one member's row in groups.js: the line under the name, the button, and the picker below.
 export function coachMember(m, group) {
   const on = coachView(group) && m.id !== me()?.id && plans;
   if (!on) return null;
-  const title = C.by.get(m.id);
+  const has = C.by.get(m.id);
   const open = C.picking === m.id;
   const list = assignable();
+  const off = C.busy ? " disabled" : "";
   const pickRow = (p) => `
-    <li class="mrow"><button type="button" class="row" data-act="g-asgpick" data-group="${esc(group.id)}" data-student="${esc(m.id)}" data-plan="${esc(p.id)}"${C.busy ? " disabled" : ""}>
-      <span class="rtext"><b>${esc(p.title)}</b></span>
+    <li class="mrow"><button type="button" class="row" data-act="g-asgpick" data-group="${esc(group.id)}" data-student="${esc(m.id)}" data-plan="${esc(p.id)}"${off}>
+      <span class="rtext"><b>${esc(p.title)}</b>${has ? `<small>${p.pub === has.plan ? "They have this now" : "Switch them to this plan"}</small>` : ""}</span>
     </button></li>`;
+  const mine = has && adjusted(m.id);
+  const adjustRow = has ? `
+    <li class="mrow"><button type="button" class="row" data-act="g-adjust" data-group="${esc(group.id)}" data-student="${esc(m.id)}" data-name="${esc(m.name)}"${off}>
+      <span class="rtext"><b>${mine ? "Edit" : "Adjust"} ${esc(has.title)} for ${esc(m.name)}</b><small>${mine ? "Only they have this version" : "A version only they get"}</small></span>
+    </button></li>` : "";
+  const rows = adjustRow + list.map(pickRow).join("");
   return {
-    sub: title ? `Plan: ${esc(title)}` : "",
-    button: `<button type="button" class="gact" data-act="g-asg" data-student="${esc(m.id)}">${open ? "Cancel" : title ? "Change plan" : "Assign a plan"}</button>`,
+    sub: has ? `Plan: ${esc(has.title)}${mine ? " · adjusted" : ""}` : "",
+    button: `<button type="button" class="gact" data-act="g-asg" data-student="${esc(m.id)}">${open ? "Cancel" : has ? "Change plan" : "Assign a plan"}</button>`,
     below: !open ? "" : `
       <li class="gpick">
-        ${list.length ? `<ul class="card rows">${list.map(pickRow).join("")}</ul>`
-          : `<p class="empty">You have no plan of your own to assign yet. Build one on the Plan tab.</p>`}
-        ${C.busy ? `<p class="foot">Sending…</p>` : ""}
+        ${rows ? `<ul class="card rows">${rows}</ul>` : ""}
+        ${list.length ? "" : NO_PLANS}
+        ${C.busy ? `<p class="foot">${C.busy === "adjust" ? "Opening…" : "Sending…"}</p>` : ""}
         ${C.error ? `<p class="formerr" role="alert">${esc(C.error)}</p>` : ""}
       </li>`,
   };
+}
+
+/* ---------- one plan for several students ---------- */
+
+const AT_ONCE = 5;
+const studentCount = (n) => `${n} ${n === 1 ? "student" : "students"}`;
+
+// For the Students section in groups.js: the line about what was just assigned, the button, and the
+// panel that takes the rows' place while it's open ("" when it isn't).
+export function studentsSeveral(group, students) {
+  const out = { note: "", button: "", panel: "" };
+  if (!coachView(group) || !plans) return out;
+  const here = C.group === group.id;
+  if (here && C.done) { out.note = `<p class="gnote" role="status">${esc(C.done)}</p>`; C.done = ""; }
+  if (students.length >= 2) out.button = `<button type="button" class="ghostbtn gsevopen" data-act="g-sev" data-group="${esc(group.id)}">Assign one plan to several</button>`;
+  const s = here ? C.sev : null;
+  if (!s) return out;
+  const list = assignable();
+  s.ids = students.map((m) => m.id);
+  s.who = new Set(s.ids.filter((id) => s.who.has(id))); // someone may have left since
+  if (!list.some((p) => p.id === s.plan)) s.plan = "";
+  const off = s.busy ? " disabled" : "";
+  const row = (role, on, attrs, name, small = "") => `
+    <li><button type="button" class="row" role="${role}" aria-checked="${on}" ${attrs}${off}>
+      <span class="st ${on ? "done" : "later"}" aria-hidden="true">${on ? ctx.TICK : ""}</span>
+      <span class="rtext"><b>${esc(name)}</b>${small ? `<small>${esc(small)}</small>` : ""}</span>
+    </button></li>`;
+  const planLine = (id) => {
+    const has = C.by.get(id);
+    return has ? `Plan: ${has.title}${adjusted(id) ? " · adjusted" : ""}` : "No plan yet";
+  };
+  const ready = s.plan && s.who.size;
+  out.panel = `
+    <div class="gsev">
+      <h3 class="pdayname">Plan</h3>
+      ${list.length ? `<ul class="card rows" role="radiogroup" aria-label="Plan">${list.map((p) => row("radio", p.id === s.plan, `data-act="g-sevplan" data-plan="${esc(p.id)}"`, titleOf(p))).join("")}</ul>` : NO_PLANS}
+      <h3 class="pdayname">Students</h3>
+      <ul class="card rows" role="group" aria-label="Students">
+        ${row("checkbox", s.who.size > 0 && s.who.size === s.ids.length, `data-act="g-sevwho"`, "Everyone")}
+        ${students.map((m) => row("checkbox", s.who.has(m.id), `data-act="g-sevwho" data-student="${esc(m.id)}"`, m.name, planLine(m.id))).join("")}
+      </ul>
+      <p class="foot">This replaces the plan they have now. Their logs stay.</p>
+      <button type="button" class="cta" data-act="g-sevsend"${ready && !s.busy ? "" : " disabled"}>${ready ? `Assign to ${studentCount(s.who.size)}` : "Pick a plan and students"}</button>
+      ${s.busy ? `<p class="foot">Sending…</p>` : ""}
+      ${s.error ? `<p class="formerr" role="alert">${esc(s.error)}</p>` : ""}
+      <button type="button" class="quiet" data-act="g-sevcancel"${off}>Cancel</button>
+    </div>`;
+  return out;
+}
+
+async function sendSeveral() {
+  const s = C.sev;
+  if (!s || s.busy) return;
+  const plan = assignable().find((p) => p.id === s.plan);
+  const who = s.ids.filter((id) => s.who.has(id));
+  if (!plan || !who.length) return;
+  const group = C.group;
+  const title = titleOf(plan);
+  const failed = new Set();
+  let first = null;
+  s.busy = true;
+  s.error = "";
+  redraw();
+  try {
+    const planId = await onServer(plan);
+    for (let i = 0; i < who.length; i += AT_ONCE) {
+      await Promise.all(who.slice(i, i + AT_ONCE).map(async (student) => {
+        try {
+          await rpc("assign_plan", { p_group: group, p_student: student, p_plan: planId });
+          if (C.group === group) C.by.set(student, { plan: planId, title });
+        } catch (e) {
+          failed.add(student);
+          first ??= e;
+        }
+      }));
+    }
+  } catch (e) { // the plan never got up: nobody has it
+    who.forEach((id) => failed.add(id));
+    first = e;
+  }
+  s.busy = false;
+  if (C.sev !== s) return; // another group was opened meanwhile: nothing to say there
+  if (failed.size) {
+    s.who = failed; // only those are left ticked, so Assign tries them again
+    // errText() often ends in "Try again." itself; the line says how, so that part is dropped.
+    s.error = `${failed.size} of ${who.length} didn't get it: ${why(first).replace(/\.*( Try again)?\.*$/, "")}. Tap Assign to try again.`;
+  } else {
+    C.sev = null;
+    C.done = `${title} assigned to ${studentCount(who.length)}.`;
+  }
+  redraw();
+}
+
+/* ---------- a version of a plan for one student ---------- */
+
+// Opens their version in the builder, making it from the assigned plan the first time.
+async function adjust({ group, student, name }) {
+  const has = C.by.get(student);
+  if (C.busy || !has || C.group !== group) return;
+  const open = (id) => {
+    C.picking = "";
+    ctx.goPlan();
+    plans.openEdit(id);
+  };
+  C.error = "";
+  const found = versionFor(student, group, has.plan);
+  if (found) { open(found.id); return; }
+  C.error = plans.room();
+  if (C.error) { redraw(); return; }
+  C.busy = "adjust";
+  redraw();
+  const seq = C.seq;
+  try {
+    const rows = await rest(`plans?id=eq.${encodeURIComponent(has.plan)}&select=id,title,body`);
+    const row = Array.isArray(rows) ? rows[0] : null;
+    // Not a fresh copy: the weeks and workouts keep the server's ids, which is how the student's
+    // phone knows this is the plan they have, changed. Only the plan's own id is new.
+    const plan = row && cleanPlan({ title: row.title, weeks: row.body?.weeks, for: { id: student, name, group, base: has.plan } });
+    C.busy = "";
+    // Moved on while it loaded: don't pull them over to the Plan tab.
+    if (seq !== C.seq || C.picking !== student || (ctx.page && ctx.page() !== "groups")) { redraw(); return; }
+    if (!plan || checkPlan(plan)) C.error = "Couldn't open this plan.";
+    else if (!plans.add(plan)) C.error = plans.room();
+    else { open(plan.id); return; }
+  } catch (e) {
+    C.busy = "";
+    if (seq === C.seq) C.error = why(e);
+  }
+  redraw();
+}
+
+// On the version's own page: send it, or say that it's sent. busy and errFor are plan ids.
+const F = { busy: "", error: "", errFor: "" };
+
+export function forBlockHtml(plan) {
+  const name = esc(plan.for.name);
+  if (plan.pub && !plan.stale) return `<p class="foot">Sent to ${name}. Only they have this version, so changes to your other plans don't reach it.</p>`;
+  const missing = checkPlan(plan);
+  const busy = F.busy === plan.id;
+  return `
+    <div class="forblock">
+      <button type="button" class="cta" data-act="p-for-send" data-plan="${esc(plan.id)}"${missing || F.busy ? " disabled" : ""}>${busy ? "Sending…" : `Send to ${name}`}</button>
+      <p class="foot">${missing ? esc(missing) : "Only they get this version. Their logs stay."}</p>
+      ${F.errFor === plan.id && F.error ? `<p class="formerr" role="alert">${esc(F.error)}</p>` : ""}
+    </div>`;
+}
+
+async function sendFor(id) {
+  const plan = plans?.get(id);
+  if (!plan?.for || F.busy || checkPlan(plan)) return;
+  const { group, id: student } = plan.for;
+  const content = (p) => JSON.stringify([p.title, p.weeks]);
+  const sent = content(plan);
+  F.busy = id;
+  F.error = "";
+  redraw();
+  let planId = "";
+  try {
+    planId = await sendUp(plan);
+    await rpc("assign_plan", { p_group: group, p_student: student, p_plan: planId });
+    if (C.group === group) C.by.set(student, { plan: planId, title: titleOf(plan) });
+    // Changed while it was on its way: the button comes back.
+    const now = plans.get(id);
+    if (now && content(now) !== sent) plans.patch(id, { stale: true });
+  } catch (e) {
+    if (planId) plans.patch(id, { stale: true }); // it's up but not theirs yet: keep the button
+    F.error = why(e);
+    F.errFor = id;
+  }
+  F.busy = "";
+  redraw();
 }
 
 // True when the tap was one of ours. Errors are shown under the picker, not thrown.
@@ -136,16 +343,38 @@ export async function coachGroupClick(act, btn) {
     C.error = "";
     redraw();
     try {
-      // His copy on the server is what the student reads. Edits he hasn't shared yet (stale) are not
-      // published by assigning; only a plan never shared is sent up.
-      const planId = plan.pub ? plan.pub : await sendUp(plan);
+      // His copy on the server is what the student reads.
+      const planId = await onServer(plan);
       await rpc("assign_plan", { p_group: group, p_student: student, p_plan: planId });
-      C.by.set(student, plan.title.trim() || "My plan");
-      C.picking = "";
+      if (C.group === group) {
+        C.by.set(student, { plan: planId, title: titleOf(plan) });
+        C.picking = "";
+      }
     } catch (e) {
-      C.error = e?.said ? e.message : errText(e);
+      if (C.group === group) C.error = why(e);
     }
     C.busy = "";
+    redraw();
+  } else if (act === "g-adjust") {
+    await adjust(btn.dataset);
+  } else if (act === "g-sev") {
+    if (C.group !== btn.dataset.group) return;
+    C.sev = { plan: "", who: new Set(), ids: [], busy: false, error: "" };
+    C.picking = "";
+    C.done = "";
+    redraw();
+  } else if (act === "g-sevsend") {
+    await sendSeveral();
+  } else if (C.sev && !C.sev.busy) {
+    const s = C.sev;
+    const id = btn.dataset.student;
+    if (act === "g-sevcancel") C.sev = null;
+    else if (act === "g-sevplan") s.plan = btn.dataset.plan;
+    else if (act !== "g-sevwho") return;
+    else if (!id) s.who = new Set(s.who.size === s.ids.length ? [] : s.ids); // "Everyone"
+    else if (s.who.has(id)) s.who.delete(id);
+    else s.who.add(id);
+    s.error = "";
     redraw();
   }
 }
@@ -175,29 +404,41 @@ export function refreshAssignments(force = false) {
   }).catch(() => { S.asked = Date.now() - THROTTLE_MS + RETRY_MS; /* no signal: try again in 30 s, not on every draw */ });
 }
 
-// On his phone: a plan saved from this server plan. The same assignment row can carry another plan
-// later (the coach re-assigns); that one is not on the phone, and the old plan stays with its logs.
-const onPhone = (a) => plans?.all().find((p) => p.asg?.plan === a.plan.id && p.asg.id === a.id) ?? null;
-const sameServerPlan = (a) => plans?.all().find((p) => p.asg?.plan === a.plan.id) ?? null;
+// Which plan on their phone each assignment is about (coach-logic.js).
+const matches = () => matchAssignments(plans?.all(), S.rows);
 
-// The coach assigned the same plan again under a new assignment row: point his copy at it.
+// The coach assigned the same plan again under a new assignment row: point their copy at it.
 function relink() {
   for (const a of S.rows ?? []) {
-    const p = sameServerPlan(a);
-    if (p && p.asg.id !== a.id && !onPhone(a)) plans.patch(p.id, { asg: { ...p.asg, id: a.id } });
+    const m = matches().get(a.id);
+    const p = m?.kind === "same" ? plans.get(m.plan) : null;
+    if (p && p.asg.id !== a.id) plans.patch(p.id, { asg: { ...p.asg, id: a.id } });
   }
 }
-const rowFor = (planId) => { const p = plans?.get(planId); return p?.asg ? (S.rows ?? []).find((a) => a.id === p.asg.id && a.plan.id === p.asg.plan) ?? null : null; };
+
+// The assignment a saved plan follows, and whether it's another version of it: { row, kind } or null.
+function rowFor(planId) {
+  const plan = plans?.get(planId);
+  if (!plan?.asg) return null;
+  const match = matches();
+  const rows = (S.rows ?? []).filter((a) => match.get(a.id)?.plan === planId);
+  const row = rows.find((a) => a.id === plan.asg.id) ?? rows[0];
+  return row ? { row, kind: match.get(row.id).kind } : null;
+}
 
 // The line under a plan in the list, or "" if the coach hasn't changed it.
-export const updateReady = (plan) => Boolean(plan?.asg && rowFor(plan.id) && needsUpdate(plan, rowFor(plan.id)));
+export const updateReady = (plan) => {
+  const f = plan?.asg ? rowFor(plan.id) : null;
+  return Boolean(f && (f.kind === "version" || needsUpdate(plan, f.row)));
+};
 
 // <li> rows for the top of "Your plans": assignments not on his phone yet.
 export function incomingHtml() {
   if (!me() || !plans) return "";
   const warn = S.warn;
   S.warn = "";
-  const rows = (S.rows ?? []).filter((a) => !onPhone(a) && !sameServerPlan(a)).map((a) => `
+  const match = matches();
+  const rows = (S.rows ?? []).filter((a) => !match.has(a.id)).map((a) => `
     <li class="mrow">
       <span class="rtext"><b>${esc(a.plan.title)}</b><small>From your coach · ${esc(a.coach.name)}</small></span>
       <button type="button" class="gact" data-act="p-asg-dismiss" data-id="${esc(a.id)}">Dismiss</button>
@@ -218,6 +459,7 @@ export function assignedBlockHtml(plan) {
 
 // For planpages.js: the room to add (the hard cap is its own), and what happened is shown in the list.
 export async function coachClick(act, btn) {
+  if (act === "p-for-send") { await sendFor(btn.dataset.plan); return; }
   const a = (S.rows ?? []).find((r) => r.id === btn.dataset.id);
   if (act === "p-asg-use") {
     if (!a || !plans) return;
@@ -240,10 +482,12 @@ export async function coachClick(act, btn) {
     redraw();
   } else if (act === "p-asg-update") {
     const local = plans?.get(btn.dataset.plan);
-    const row = local && rowFor(local.id);
+    const row = local && rowFor(local.id)?.row;
     const incoming = row && assignedPlan(row);
     if (!incoming) return;
-    plans.replace(local.id, mergePlan(local, incoming)); // same id, so it stays current if it was
+    const merged = mergePlan(local, incoming);
+    merged.asg.id = row.id; // a version can come under another assignment row
+    plans.replace(local.id, merged); // same plan id, so it stays current if it was
     redraw();
   }
 }

@@ -139,6 +139,46 @@ export function needsUpdate(local, a) {
   return local.asg.plan === a.plan.id && a.plan.at > local.asg.at;
 }
 
+// Every workout's id in a plan's body: the server's own, or (`key` "from") the one a local copy
+// remembers. Whatever isn't shaped like a plan gives nothing.
+function dayIds(weeks, key) {
+  const list = (v) => (Array.isArray(v) ? v : []);
+  return list(weeks).flatMap((w) => list(w?.days).map((d) => d?.[key])).filter((id) => typeof id === "string" && id);
+}
+
+// Which plan on the student's phone each assignment is about: row id → { plan: local id, kind }.
+// "same": saved from that very server plan. "version": saved from another one that shares a workout,
+// as when the coach adjusts a plan for one student, or goes back to the original. A version comes
+// as an update to the plan they already have, so their logs stay. No entry: it's a new plan to them.
+export function matchAssignments(plans, rows) {
+  const out = new Map();
+  const locals = (Array.isArray(plans) ? plans : []).filter((p) => p?.asg);
+  const list = (Array.isArray(rows) ? rows : []).filter((r) => r?.plan);
+  const used = new Set();
+  const take = (row, plan, kind) => { used.add(plan); out.set(row.id, { plan: plan.id, kind }); };
+  // All the exact ones first, so a version never takes a plan that another row is really about.
+  for (const row of list) {
+    const same = locals.filter((p) => p.asg.plan === row.plan.id);
+    const p = same.find((x) => x.asg.id === row.id) ?? same[0];
+    if (p) take(row, p, "same");
+  }
+  for (const row of list) {
+    if (out.has(row.id)) continue;
+    const ids = new Set(dayIds(row.plan.body?.weeks, "id"));
+    let best = null;
+    let top = 0;
+    for (const p of locals) {
+      if (used.has(p)) continue;
+      const shared = dayIds(p.weeks, "from").filter((id) => ids.has(id)).length;
+      if (!shared) continue;
+      const score = p.asg.id === row.id ? Infinity : shared;
+      if (score > top) { best = p; top = score; }
+    }
+    if (best) take(row, best, "version");
+  }
+  return out;
+}
+
 /* ---------- progress a student shares with his coach ---------- */
 
 // Only numbers and exercise, workout and plan names leave the phone: never a note of any kind.

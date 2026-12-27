@@ -1263,7 +1263,7 @@ initPlans({
 });
 
 initGroups({
-  esc, LEFT, RIGHT, TICK, MEDAL, PERSON, count, numHtml, recHtml, fmtDuration, armed, render, toTop, goGroups, avatarHtml,
+  esc, LEFT, RIGHT, TICK, MEDAL, PERSON, count, numHtml, recHtml, fmtDuration, armed, render, toTop, goGroups, goPlan, avatarHtml,
   page: () => page,
   myTier,
   setTier(t) { const was = tier; setTier(t); if (tier !== was) render(); },

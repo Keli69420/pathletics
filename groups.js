@@ -10,7 +10,7 @@ import {
 } from "./share-logic.js";
 import { cleanAvatar } from "./picture.js";
 import { SOCIAL } from "./config.js";
-import { initCoach, coachView, coachMember, studentsOverview, coachGroupLoad, coachGroupClick, setSharing, sendProgress, studentLoad, studentHtml } from "./coach.js";
+import { initCoach, coachView, coachMember, studentsOverview, studentsSeveral, coachGroupLoad, coachGroupClick, setSharing, sendProgress, studentLoad, studentHtml } from "./coach.js";
 import { clearNotes, heldForTyping, hasNotes } from "./notes.js";
 
 export const groupsOn = configured;
@@ -258,10 +258,12 @@ function studentsHtml(g) {
     const co = coachMember(m, g);
     return personRow(m, esc(m.name), [...lines, co?.sub], shares || hasNotes(m.id), co);
   };
+  const sev = studentsSeveral(g, list.map((x) => x.m));
   return `
     ${title}
+    ${sev.note}
     ${line ? `<p class="foot">${line}</p>` : ""}
-    <ul class="card rows">${list.map(row).join("")}</ul>`;
+    ${sev.panel || `<ul class="card rows">${list.map(row).join("")}</ul>${sev.button}`}`;
 }
 
 /* ---------- sharing progress with a coach ---------- */
@@ -831,7 +833,7 @@ export async function groupsClick(act, btn) {
   if (act === "g-retry") { G.error = ""; if ((G.view === "group" || G.view === "gsettings") && G.group) openGroup(G.group, G.view); else load(); return; }
   if (act === "g-settings") return to("gsettings");
   if (act === "g-settingsback") return to("group");
-  if (act === "g-asg" || act === "g-asgpick") { coachGroupClick(act, btn); return; }
+  if (act === "g-asg" || act === "g-asgpick" || act === "g-adjust" || act.startsWith("g-sev")) { coachGroupClick(act, btn); return; }
   if (act === "g-student") {
     const m = G.group?.members?.find((x) => x.id === id);
     if (!m) return;

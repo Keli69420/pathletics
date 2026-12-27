@@ -7,6 +7,8 @@
 // `by` is who made it when it's a copy of someone's shared plan, `src` that plan's id on the server.
 // `asg` marks a plan the coach assigned: { id, plan, at, coach } (coach-logic.js).
 // `pub`, `listed` and `stale` are about his own plan's shared copy (market.js).
+// `for` marks a coach's version of a plan for one student: { id, name, group, base }, the student,
+// their name, the group, and the server id of the plan it was made from (coach.js).
 //
 // Weeks and workouts have ids of their own, and logs hang on those ids, so renaming one never
 // detaches what he logged. Exercises stay keyed by name, like in the coach's file: the ladder
@@ -26,6 +28,7 @@ const newPartId = (lead, rand) => rid(lead, 6, rand);
 const text = (v, max) => (typeof v === "string" ? v.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
 const whole = (v, min, max) => (Number.isInteger(v) && v >= min && v <= max ? v : null);
 const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isUuid = (v) => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
 
 /* ---------- reading: from this phone's storage, or from the server ---------- */
 
@@ -101,6 +104,14 @@ export function cleanPlan(raw, { fresh = false, adopt = false, rand = Math.rando
   const by = text(raw.by, LIMITS.name);
   if (by) plan.by = by;
   if (typeof raw.src === "string" && /^[0-9a-f-]{36}$/i.test(raw.src)) plan.src = raw.src;
+  // A coach's version for one student. Before `pub`, so the order stays the same once it's sent
+  // (the builder compares the plan as text to see whether anything changed). Copies never have it.
+  if (!fresh && isObj(raw.for)) {
+    const f = raw.for;
+    if (isUuid(f.id) && isUuid(f.group) && isUuid(f.base)) {
+      plan.for = { id: f.id, name: text(f.name, LIMITS.name) || "Student", group: f.group, base: f.base };
+    }
+  }
   // His own plan, once he has shared it: the id of the copy on the server, whether that copy is in
   // the marketplace, and whether he has changed the plan since. A fresh copy starts unshared.
   if (!fresh && typeof raw.pub === "string" && /^[0-9a-f-]{36}$/i.test(raw.pub)) {
