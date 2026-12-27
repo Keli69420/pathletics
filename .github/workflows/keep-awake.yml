@@ -1,0 +1,26 @@
+# The free database is paused after about a week without use. This asks it one small question twice a
+# week. The key is the public one from config.js; without signing in the answer is always "permission
+# denied", which is what we want: it proves the database itself answered. Any other answer fails the
+# run, and GitHub emails the owner of the repo.
+name: Keep the database awake
+on:
+  schedule:
+    - cron: "23 5 * * 1,4"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ask the database
+        run: |
+          url=$(sed -n 's/^export const SUPABASE_URL = "\(.*\)";$/\1/p' config.js)
+          key=$(sed -n 's/^export const SUPABASE_KEY = "\(.*\)";$/\1/p' config.js)
+          test -n "$url" && test -n "$key"
+          answer=$(curl -sS --max-time 30 --retry 3 --retry-all-errors --retry-delay 20 -X POST "$url/rest/v1/rpc/search_people" \
+            -H "apikey: $key" -H "content-type: application/json" -d '{"p_q":"zz"}')
+          echo "$answer"
+          echo "$answer" | grep -q '"42501"'
