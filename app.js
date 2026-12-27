@@ -1243,8 +1243,16 @@ async function openFromPush(raw) {
   if (n && mine === tapped && page === "home" && !sharing() && openWorkout(n.date, n.day)) showNote(n);
 }
 
-// sw.js leaves each tap here too, for an app that was asleep or opened without the part after the #.
-async function leftOpen() {
+// sw.js leaves each tap here too, for an app that was asleep or opened without the part after the #:
+// an iPhone always drops that part when the app was closed. The tap can be left a moment after the app
+// is up, so it looks a few times.
+const LOOKS_MS = [0, 300, 800, 1500, 3000, 5000];
+let looks = [];
+function leftOpen() {
+  looks.forEach(clearTimeout);
+  looks = LOOKS_MS.map((ms) => setTimeout(takeLeft, ms));
+}
+async function takeLeft() {
   try {
     if (!(await caches.has("pathletics-open"))) return;
     const t = await (await (await caches.open("pathletics-open")).match("./open"))?.json();
@@ -1347,6 +1355,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { flush(); return; }
   checkRollover();
   leftOpen();
+  newWorker();
   pushOnOpen();
   if (page === "home") freshNotes();
   else if (page === "plan" && !planPageOpen()) refreshAssignments();
@@ -1389,8 +1398,17 @@ async function start() {
 
 start();
 
+// Notifications are handled by sw.js, and a phone can keep an old one for long: an app that is only
+// brought back to the front never loads again. So it's asked for here, at most every ten minutes.
+let workerAt = 0;
+function newWorker() {
+  if (Date.now() - workerAt < 10 * 60 * 1000) return;
+  workerAt = Date.now();
+  navigator.serviceWorker?.getRegistration().then((r) => r?.update()).catch(() => {});
+}
+
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("./sw.js").catch(() => {});
+  navigator.serviceWorker.register("./sw.js").then(newWorker).catch(() => {});
   navigator.serviceWorker.addEventListener?.("message", (e) => {
     if (e.data?.type !== "open") return;
     openFromPush(e.data);

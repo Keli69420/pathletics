@@ -3,7 +3,7 @@
 // the saved copy after 1.5 s so a bad gym signal can't hang it. Proven on Yapp.
 // Only the page's own files and fonts pass through here. The client's logs never do, and neither
 // does anything to or from the Groups server: that's another address, and goes straight out.
-const CACHE = "coach-v19";
+const CACHE = "coach-v20";
 const SHELL = ["./", "./index.html", "./styles.css", "./logic.js", "./picture.js", "./weight.js", "./plans.js", "./planpages.js", "./market-logic.js", "./market.js", "./share-logic.js", "./coach-logic.js", "./coach.js", "./notes-logic.js", "./notes.js", "./config.js", "./social.js", "./groups.js", "./home-logic.js", "./home.js", "./push-logic.js", "./push.js", "./follow-logic.js", "./follow.js", "./app.js", "./plans/muscle-up.md", "./manifest.webmanifest", "./icon-180.png"];
 const TIMEOUT_MS = 1500;
 const FONT_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com"];
@@ -82,7 +82,8 @@ self.addEventListener("push", (e) => {
 
 async function openAt({ path, from, day }) {
   const target = { path, ...(from ? { from, day } : {}), id: Date.now() };
-  // A sleeping app can miss the message, or open without the part after the #: it finds this instead.
+  // A sleeping app can miss the message, and an iPhone opens a closed one without the part after the #:
+  // the app finds this instead. It has to be there before the app opens.
   try { await (await caches.open(OPEN)).put("./open", new Response(JSON.stringify(target))); } catch { /* the message is enough */ }
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   // Only a Pathletics window: other apps live on the same origin.
