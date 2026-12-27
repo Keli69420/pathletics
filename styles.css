@@ -601,3 +601,19 @@ button.gname { background: none; border: 0; padding: 0; color: inherit; font: in
 .fperson .rtext b { font-size: 20px; }
 .fwide { width: 100%; margin-top: 12px; }
 .follow .mrow .gicon { flex: none; }
+
+/* Feedback on one workout, between coach and student. */
+.notesbox { padding: 14px 18px; }
+.wkout .notesbox { padding-top: 2px; }
+.nlist li + li { margin-top: 12px; }
+.nlist:not(:empty) + .nform { margin-top: 12px; }
+.nhead { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.nhead b { min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.nhead small { flex: none; font-size: 13px; color: var(--muted); }
+.nbody { font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.nform { display: flex; flex-direction: column; gap: 8px; }
+.nform textarea, .nform select { width: 100%; min-width: 0; border: 0; border-radius: 14px; background: var(--fill); color: var(--ink); font: inherit; font-size: 16px; }
+.nform textarea { padding: 10px 12px; resize: vertical; }
+.nform select { height: 40px; padding: 0 10px; }
+.nform .ghostbtn { align-self: flex-end; }
+.rtext small.newnote, .rtext small .newnote { color: var(--pink-ink); font-weight: 600; }

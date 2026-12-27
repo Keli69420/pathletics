@@ -79,3 +79,15 @@ join public.profiles rp on rp.id = r.reporter
 left join public.group_members om on om.group_id = g.id and om.role = 'owner'
 left join public.profiles o on o.id = om.user_id
 order by r.created_at desc;
+
+-- 14. Reported workout notes, newest first, with the text as it was when reported.
+--     "deleted" means the writer (or an account removal) has already taken the note away.
+select r.created_at as reported, a.name as author, rp.name as reporter, r.body,
+  not exists (select 1 from public.workout_notes w where w.id = r.note_id) as deleted, r.note_id
+from private.note_reports r
+join public.profiles a on a.id = r.author
+join public.profiles rp on rp.id = r.reporter
+order by r.created_at desc;
+
+-- 15. Remove a workout note (copy its note_id from snippet 14).
+delete from public.workout_notes where id = 'NOTE-ID';

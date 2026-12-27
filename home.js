@@ -3,6 +3,7 @@
 import { weekStreak, totalWorkouts, thisWeek } from "./home-logic.js";
 import { groupsOn, accountValue } from "./groups.js";
 import { followingHtml } from "./follow.js";
+import { fromCoachHtml, takeNote } from "./notes.js";
 import { SOCIAL } from "./config.js";
 
 let ctx = null;
@@ -60,12 +61,17 @@ export function homeHtml() {
       </header>
       ${streakCard()}
       ${weekCards()}
+      ${groupsOn ? fromCoachHtml() : ""}
       ${upNextHtml()}
       ${feedHtml()}
     </section>`;
 }
 
-// Taps on Home rows: go to a tab.
+// Taps on Home rows: go to a tab, or to the workout a coach wrote about.
 export function homeClick(act, btn) {
   if (act === "h-go") ctx.goTo(btn.dataset.to);
+  if (act === "h-note") {
+    const n = takeNote(btn.dataset.id);
+    if (!n || !ctx.openWorkout(n.date, n.day)) ctx.render(); // not on this phone: just read
+  }
 }

@@ -11,6 +11,8 @@ import { fmtSet } from "./weight.js";
 import { timeAgo } from "./share-logic.js";
 import { checkPlan } from "./plans.js";
 import { sendUp } from "./market.js";
+import { loadCoachNotes, loadStudentNotes, hasUnread, coachThread, otherThreads } from "./notes.js";
+import { threadKey } from "./notes-logic.js";
 
 // Both groups.js and planpages.js pass what they have; the drawing helpers are the same in each.
 let ctx = {};
@@ -31,13 +33,13 @@ const C = { group: "", by: new Map(), seen: null, picking: "", busy: "", error: 
 // A coaching group seen by its owner with the coach account.
 export const coachView = (group) => Boolean(group?.owner && group.kind === "coaching" && (ctx.myTier?.() ?? "free") === "coach");
 
-// Asked when a coaching group he owns opens. The two halves fail on their own: without one the rows
-// show no plan, without the other just "Sharing progress".
+// Asked when a coaching group he owns opens. The parts fail on their own: without one the rows
+// show no plan, "Sharing progress" only, or no "New note".
 export async function coachGroupLoad(groupId, shareIds = []) {
   if (!me()) return;
   const n = ++C.seq;
   if (C.group !== groupId) { C.group = groupId; C.by = new Map(); C.seen = null; C.picking = ""; C.error = ""; }
-  await Promise.all([loadAssigned(groupId, n), loadOverview([...shareIds].filter(Boolean), n)]);
+  await Promise.all([loadAssigned(groupId, n), loadOverview([...shareIds].filter(Boolean), n), loadCoachNotes(() => n === C.seq)]);
 }
 
 async function loadAssigned(groupId, n) {
@@ -79,7 +81,8 @@ export function studentsOverview(groupId, students, shares) {
   const trained = list.filter((x) => x.summary?.week > 0).length;
   const off = list.filter((x) => !x.shares).length;
   const line = seen ? `${trained} of ${list.length} trained this week${off ? ` · ${off} not sharing` : ""}` : "";
-  const lines = ({ shares: sharing, summary: s }) => {
+  const lines = (x) => (hasUnread(x.m.id) ? [...training(x), `<span class="newnote">New note</span>`] : training(x));
+  const training = ({ shares: sharing, summary: s }) => {
     if (!sharing) return ["Not sharing"];
     if (!s) return ["Sharing progress"];
     const week = s.week ? `${plural(s.week, "workout")} this week` : "";
@@ -309,6 +312,7 @@ const St = { id: "", snap: null, at: 0, error: "", seq: 0 };
 export async function studentLoad(id) {
   const n = ++St.seq;
   Object.assign(St, { id, snap: null, at: 0, error: "" });
+  loadStudentNotes(id); // on its own: draws again when they arrive
   try {
     const rows = await rest(`progress?select=body,updated_at&user_id=eq.${encodeURIComponent(id)}`);
     if (n !== St.seq) return;
@@ -333,10 +337,31 @@ const agoText = (ago) => (ago === 0 ? "This week" : `${ago}w ago`);
 // "1 set", "3 sets".
 const plural = (k, word) => `${k} ${word}${k === 1 ? "" : "s"}`;
 
-export function studentHtml() {
+// `name` is the student's and `group` where the coach writes to them.
+export function studentHtml(name, group) {
   if (St.snap == null) return `<p class="empty">Loading…</p>`;
-  if (!St.snap) return `<p class="empty">${esc(St.error || "Nothing shared yet.")}</p>`;
+  const sets = (w) => w.items.reduce((n, it) => n + it.sets.length, 0);
+  // One workout with its feedback. Without `items` it's a thread whose workout isn't shared (any more).
+  const drawn = new Set();
+  const workout = (w) => {
+    const key = threadKey(w.date, w.day);
+    const t = drawn.has(key) ? null : coachThread(St.id, name, group, w.date, w.day); // two alike share one thread
+    drawn.add(key);
+    return `
+    <li><details class="wkout"${t?.open ? " open" : ""}>
+      <summary><span class="rtext"><b>${esc(w.day)}</b><small>${esc(dayText(w.date))}${w.items ? ` · ${plural(sets(w), "set")}` : ""}</small>${t?.fresh ? `<small class="newnote">New note</small>` : ""}</span></summary>
+      ${w.items ? `<ul class="wkitems">${w.items.map((it) => `<li><b>${esc(it.name)}</b><small>${it.sets.map((x) => esc(fmtSet(x, it.unit))).join(" · ")}</small></li>`).join("")}</ul>` : ""}
+      ${t?.box ?? ""}
+    </details></li>`;
+  };
+  const others = (shown) => otherThreads(St.id, new Set(shown.map((w) => threadKey(w.date, w.day))));
+  if (!St.snap) {
+    const loose = others([]);
+    return `<p class="empty">${esc(St.error || "Nothing shared yet.")}</p>
+    ${loose.length ? `<h2 class="sect">Workouts</h2><ul class="card rows">${loose.map(workout).join("")}</ul>` : ""}`;
+  }
   const { workouts, records } = St.snap;
+  const all = [...workouts, ...others(workouts)];
   // The weeks were counted on the day their phone sent them: move them to count from today.
   const sent = St.at ? localDay(St.at) : "";
   const weeks = shiftWeeks(St.snap.weeks, sent, localDay(Date.now()));
@@ -349,19 +374,13 @@ export function studentHtml() {
       <span class="wktrack" aria-hidden="true"><i style="width:${Math.round((w.sets / top) * 100)}%"></i></span>
       <span class="wknum">${plural(w.workouts, "workout")} · ${plural(w.sets, "set")}</span>
     </li>`;
-  const sets = (w) => w.items.reduce((n, it) => n + it.sets.length, 0);
-  const workout = (w) => `
-    <li><details class="wkout">
-      <summary><span class="rtext"><b>${esc(w.day)}</b><small>${esc(dayText(w.date))} · ${plural(sets(w), "set")}</small></span></summary>
-      <ul class="wkitems">${w.items.map((it) => `<li><b>${esc(it.name)}</b><small>${it.sets.map((x) => esc(fmtSet(x, it.unit))).join(" · ")}</small></li>`).join("")}</ul>
-    </details></li>`;
   const rec = (r) => `<li class="mrow"><span class="rtext"><b>${esc(r.name)}</b></span><span class="val">${esc(fmtSet({ v: r.best, kg: r.kg }, r.unit))}</span></li>`;
   return `
     ${St.at ? `<p class="foot">Updated ${esc(timeAgo(St.at, Date.now()))}</p>` : ""}
     <h2 class="sect">${stale ? "Weekly totals" : `Last ${list.length} weeks`}</h2>
     ${list.length ? `<ul class="card rows">${list.map(week).join("")}</ul>` : `<p class="empty">No weeks yet.</p>`}
     <h2 class="sect">Workouts</h2>
-    ${workouts.length ? `<ul class="card rows">${workouts.map(workout).join("")}</ul>` : `<p class="empty">No saved workouts yet.</p>`}
+    ${all.length ? `<ul class="card rows">${all.map(workout).join("")}</ul>` : `<p class="empty">No saved workouts yet.</p>`}
     <h2 class="sect">Records</h2>
     ${records.length ? `<ul class="card rows">${records.map(rec).join("")}</ul>` : `<p class="empty">No records yet.</p>`}`;
 }

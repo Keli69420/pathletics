@@ -171,5 +171,9 @@ export function refusal(body) {
     "following too many people": "You follow as many people as an account can (1000).",
     "too many new follows today": "You've followed a lot of people today. Try again tomorrow.",
     "cannot follow that person": "You can't follow this account.",
+    "cannot write here": "You can only write while progress is shared in this group.",
+    "bad note": "Write something, up to 500 characters.",
+    "too many notes today": "You've written a lot today. Try again tomorrow.",
+    "no such note": "That note is gone.",
   }[m] || "";
 }

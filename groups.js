@@ -11,6 +11,7 @@ import {
 import { cleanAvatar } from "./picture.js";
 import { SOCIAL } from "./config.js";
 import { initCoach, coachView, coachMember, studentsOverview, coachGroupLoad, coachGroupClick, setSharing, sendProgress, studentLoad, studentHtml } from "./coach.js";
+import { clearNotes, heldForTyping, hasNotes } from "./notes.js";
 
 export const groupsOn = configured;
 
@@ -255,7 +256,7 @@ function studentsHtml(g) {
   if (!list.length) return `${title}<p class="empty">No students yet. Send them the invite code.</p>`;
   const row = ({ m, shares, lines }) => {
     const co = coachMember(m, g);
-    return personRow(m, esc(m.name), [...lines, co?.sub], shares, co);
+    return personRow(m, esc(m.name), [...lines, co?.sub], shares || hasNotes(m.id), co);
   };
   return `
     ${title}
@@ -268,7 +269,7 @@ function studentsHtml(g) {
 const ASKED_KEY = "pathletics.progressAsked";
 const askedIds = () => { try { const l = JSON.parse(localStorage.getItem(ASKED_KEY)); return Array.isArray(l) ? l : []; } catch { return []; } };
 const markAsked = (id) => { try { localStorage.setItem(ASKED_KEY, JSON.stringify([...new Set([...askedIds(), id])].slice(-100))); } catch { /* asked again next time */ } };
-const INCLUDES = "Your saved workouts with sets and weights, your PRs and weekly totals. Never your notes.";
+const INCLUDES = "Your saved workouts with sets and weights, your PRs and weekly totals. The notes you write while training stay on this phone.";
 
 // The card on a coaching group's page, until he has answered for that group on this phone.
 function consentHtml(g) {
@@ -313,6 +314,13 @@ function fetchMine() {
     .catch(() => {});
 }
 
+// The coaching groups he shares with, for the feedback box under a saved workout.
+export function sharingGroups() {
+  if (!me()) return [];
+  if (G.mine == null) { setTimeout(fetchMine, 0); return []; }
+  return G.mine.filter((x) => x.on === true);
+}
+
 // Settings → Data & privacy: the "Coaches" section. Empty when he has no coach.
 export function coachesHtml() {
   if (!me()) return "";
@@ -334,7 +342,7 @@ function studentPageHtml() {
   return `
     ${back("g-studentback", G.group?.name || "Group")}
     ${head(G.student.name, "Shared progress")}
-    ${studentHtml()}`;
+    ${studentHtml(G.student.name, G.group?.id ?? "")}`;
 }
 
 async function setShare(group, on) {
@@ -538,6 +546,7 @@ function redraw() {
     if (btn && !G.share.sending) btn.disabled = !G.share.audience;
     return;
   }
+  if (heldForTyping()) return;
   const el = ctx.page() === "groups" && document.getElementById("gbody");
   if (el) el.innerHTML = bodyHtml();
 }
@@ -546,6 +555,7 @@ function failed(e) {
   if (e?.kind === "auth") {
     forget();
     setSharing(false);
+    clearNotes();
     ctx.setTier?.("free");
     G = { ...fresh(), view: "signin", note: "Please sign in again." };
   } else {
@@ -876,6 +886,7 @@ export async function groupsClick(act, btn) {
   if (act === "g-signout") {
     signOut();
     setSharing(false);
+    clearNotes();
     ctx.setTier?.("free");
     G = fresh();
     ctx.render();
@@ -948,6 +959,7 @@ export async function groupsClick(act, btn) {
       await rpc("delete_my_account");
       forget();
       setSharing(false);
+      clearNotes();
       ctx.setTier?.("free");
       G = { ...fresh(), note: "Your account and posts are deleted." };
       ctx.render();

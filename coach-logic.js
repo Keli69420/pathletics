@@ -149,6 +149,10 @@ const count = (v, hi) => { const n = num(v, 0, hi); return n == null ? null : Ma
 const unitOf = (u) => (u === "sec" ? "sec" : u === "reps" ? "reps" : null);
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
+// A day name as it's shared, also the key of its feedback thread (notes-logic.js). Cleaned twice:
+// the cut at 40 can leave a space that the coach's phone would trim.
+export const cleanDay = (v) => line(line(v, SNAP.name), SNAP.name) || "Workout";
+
 function snapSet(v, kg) {
   const n = num(v, 0, 9999);
   if (n == null) return null;
@@ -176,7 +180,7 @@ export function progressSnapshot(sessions, allLogs, today) {
       items.push({ name, unit, sets: sets.slice(0, SNAP.sets) });
     }
     if (!items.length) continue;
-    const w = { date: log.date, day: line(s.day, SNAP.name) || "Workout" };
+    const w = { date: log.date, day: cleanDay(s.day) };
     const plan = line(s.plan, SNAP.name);
     if (plan) w.plan = plan;
     const ms = num(log.ms, 0, 86400000);

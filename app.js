@@ -22,10 +22,13 @@ import { initFollow, followOpen, closeFollow, followHtml, followClick, followSub
 import { SOCIAL } from "./config.js";
 import { AVATAR_PX, cropRect, cleanAvatar } from "./picture.js";
 import { activitySnapshot, skillSnapshot } from "./share-logic.js";
-import { cleanTier, progressSnapshot } from "./coach-logic.js";
+import { cleanTier, progressSnapshot, cleanDay } from "./coach-logic.js";
+import {
+  initNotes, workoutNotesHtml, notesClick, notesSubmit, notesInput, notesToggle, notesBlur, notesTapAway, heldForTyping,
+} from "./notes.js";
 import {
   groupsOn, initGroups, groupsHtml, groupsClick, groupsSubmit, groupsInput, enterGroups,
-  sharing, stopShare, startShare, shareHtml, accountHtml, accountValue, profileChanged, coachesHtml,
+  sharing, stopShare, startShare, shareHtml, accountHtml, accountValue, profileChanged, coachesHtml, sharingGroups,
 } from "./groups.js";
 
 // The coach's plan. One file holds the ladder and every starting level (Plan A, B, C...).
@@ -236,10 +239,16 @@ const sessions = () => sessionsOfAny(plan());
 // Every plan's workouts, for whatever counts across plans: records, totals, activities.
 const everySession = () => allPlans().flatMap(sessionsOfAny);
 const current = () => currentIndex(sessions(), state.logs, today);
+// The list the workout on screen is in: a coach's note can open one from another plan.
+const shownList = () => {
+  const list = sessions();
+  if (page !== "profile" || !opened || list.some((s) => s.key === opened)) return list;
+  return allPlans().map(sessionsOfAny).find((l) => l.some((s) => s.key === opened)) ?? list;
+};
 // The workout on screen: one opened from the Plan tab, otherwise today's.
 const shownIndex = () => {
   if (page === "profile" && opened) {
-    const i = sessions().findIndex((s) => s.key === opened);
+    const i = shownList().findIndex((s) => s.key === opened);
     if (i >= 0) return i;
   }
   if (page !== "plan" || viewing == null) return current();
@@ -247,6 +256,7 @@ const shownIndex = () => {
 };
 
 function render() {
+  if (heldForTyping()) return; // drawn once he leaves the field
   for (const b of pagesEl.querySelectorAll("button")) {
     if (b.dataset.page === page) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
@@ -274,7 +284,7 @@ function render() {
   chipEl.innerHTML = "";
   // No plan chosen yet: Today and Plan show the list of plans (and a plan's page opened from it);
   // Groups, Progress and Profile work as usual.
-  const noPlanPage = !picked && !sharing() && (page === "today" || page === "plan" || (page === "profile" && opened));
+  const noPlanPage = !picked && !sharing() && (page === "today" || page === "plan" || (page === "profile" && opened && !shownList().some((s) => s.key === opened)));
   if (noPlanPage) main.innerHTML = marketOpen() ? marketHtml() : planPageOpen() ? planPageHtml() : `<section class="plan">${plansListHtml("Pick your plan")}</section>`;
   else if (sharing()) main.innerHTML = shareHtml();
   // Find plans, or a shared plan opened from a post: over whatever tab he's on.
@@ -293,7 +303,7 @@ const msgHtml = (title, body) => `<section class="msg"><h2>${esc(title)}</h2>${b
 /* ---------- Today: one workout, nothing else ---------- */
 
 function sessionHtml(i) {
-  const list = sessions();
+  const list = shownList();
   const s = list[i];
   const log = state.logs[s.key];
   const done = i === list.length - 1 && planDone(list, state.logs, today);
@@ -364,6 +374,7 @@ function savedHtml(s, next) {
       </div>
       ${records.length ? `<ul class="prs">${records.map((r) => `<li>${MEDAL}<span class="prname">${esc(r.name)}</span><span class="prval">${recHtml(r)}</span></li>`).join("")}</ul>` : ""}
     </div>
+    ${groupsOn ? workoutNotesHtml(log?.date, s.day, sharingGroups()) : ""}
     ${groupsOn ? `<button type="button" class="sharebtn" data-act="share" data-kind="activity" data-key="${esc(s.key)}">Share</button>` : ""}
     ${nextName ? `<p class="next">Up next: ${esc(nextName)}</p>` : ""}
     <button type="button" class="quiet" data-act="delete">Delete workout</button>`;
@@ -831,23 +842,24 @@ root.addEventListener("input", (e) => {
     groupsInput(el);
     return;
   }
+  if (notesInput(el)) return;
   if (plansInput(el)) return;
   if (el.id === "note") {
-    const s = sessions()[shownIndex()];
+    const s = shownList()[shownIndex()];
     if (!state.logs[s.key]) return;
     setNote(state, s, el.value, today);
     saveSoon();
     return;
   }
   if (el.matches(".k[data-item]")) {
-    const s = sessions()[shownIndex()];
+    const s = shownList()[shownIndex()];
     if (!state.logs[s.key]) return;
     setKg(state, s, el.dataset.item, Number(el.dataset.set), parseKg(el.value));
     saveSoon();
     return;
   }
   if (!el.matches(".f[data-item]")) return;
-  const s = sessions()[shownIndex()];
+  const s = shownList()[shownIndex()];
   if (!state.logs[s.key]) return;
   const item = s.items.find((it) => it.key === el.dataset.item);
   const j = Number(el.dataset.set);
@@ -876,6 +888,7 @@ root.addEventListener("mouseup", (e) => {
   justFocused = null;
 });
 root.addEventListener("focusout", (e) => {
+  notesBlur(e.target);
   if (e.target.matches(".f[data-item]") && parseNum(e.target.value) === null) e.target.value = "";
   if (e.target.dataset?.pf) plansBlur(e.target);
   // A weight is shown the way it was understood: "62,5" becomes "62.5", junk goes.
@@ -891,6 +904,10 @@ root.addEventListener("keydown", (e) => {
 
 root.addEventListener("submit", (e) => {
   e.preventDefault();
+  if (e.target.matches("form.nform")) {
+    notesSubmit(e.target);
+    return;
+  }
   if (e.target.matches("form.gform")) {
     groupsSubmit(e.target);
     return;
@@ -932,10 +949,19 @@ function armed(btn, label) {
 
 const toTop = () => document.body.scrollTo(0, 0);
 
+// Before any other tap handler, the tabs' included.
+document.addEventListener("click", (e) => notesTapAway(e.target), true);
+// "toggle" doesn't bubble.
+root.addEventListener("toggle", (e) => notesToggle(e.target), true);
+
 root.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act]");
   if (!btn) return;
   const act = btn.dataset.act;
+  if (act.startsWith("n-")) {
+    notesClick(act, btn);
+    return;
+  }
   if (act.startsWith("g-")) {
     groupsClick(act, btn);
     return;
@@ -1047,7 +1073,7 @@ root.addEventListener("click", (e) => {
     toTop();
     return;
   }
-  const s = sessions()[shownIndex()];
+  const s = shownList()[shownIndex()];
   if (act === "pause" || act === "resume") {
     const log = state.logs[s.key];
     if (act === "pause") pauseClock(log, Date.now());
@@ -1158,6 +1184,27 @@ function goTo(p) {
   toTop();
 }
 
+// A coach's note on Home: its workout, opened like one of his activities. False if it isn't here.
+function openWorkout(date, day) {
+  const hits = everySession().filter((s) => state.logs[s.key]?.date === date && cleanDay(s.day) === day);
+  const s = hits.find((x) => state.logs[x.key].done) ?? hits[0];
+  if (!s) return false;
+  flush();
+  stopShare();
+  closePlanPage();
+  closeMarket();
+  closeFollow();
+  before = "home";
+  page = "profile";
+  setting = null;
+  testing = null;
+  profileY = 0;
+  opened = s.key;
+  render();
+  toTop();
+  return true;
+}
+
 // What groups.js needs from here: the drawing helpers, his name and picture, and where he is.
 function goGroups(quiet = false) {
   page = "groups";
@@ -1191,8 +1238,9 @@ function goPlan() {
   render();
 }
 
+initNotes({ esc, armed, render });
 initHome({
-  esc, RIGHT, longDate: () => longDate(today), goTo,
+  esc, RIGHT, longDate: () => longDate(today), goTo, openWorkout, render,
   data: () => ({ logs: state.logs, today }),
   // The workout after the one he just finished; { done: true } once the plan has none left.
   next: () => {
@@ -1254,7 +1302,7 @@ setInterval(checkRollover, 60000);
 // pause times, so it stays right with the app closed or the phone locked.
 setInterval(() => {
   const el = document.getElementById("clocktime");
-  const s = el && sessions()[shownIndex()];
+  const s = el && shownList()[shownIndex()];
   if (s && state.logs[s.key]) el.textContent = fmtClock(elapsed(state.logs[s.key], Date.now()));
 }, 1000);
 

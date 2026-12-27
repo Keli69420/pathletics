@@ -712,7 +712,7 @@ begin
   delete from auth.users where id in (co, c2, fr, s, m, s3);
   delete from public.groups where id in (g, g2, gf, gp, gk);
   assert not exists (select 1 from public.profiles where id in (co, c2, fr, s, m, s3)), 'progress test people left behind';
-  assert not exists (select 1 from public.progress), 'progress rows left behind';
+  assert not exists (select 1 from public.progress where user_id in (co, c2, fr, s, m, s3)), 'progress rows left behind';
 
   perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
 end $$;
@@ -965,7 +965,7 @@ begin
   delete from auth.users where id in (ow, ad, a2, m1, m2, st);
   delete from public.groups where id in (g, gd, gh, ge);
   assert not exists (select 1 from public.profiles where id in (ow, ad, a2, m1, m2, st)), 'admin test people left behind';
-  assert not exists (select 1 from private.group_reports), 'group reports left behind';
+  assert not exists (select 1 from private.group_reports where reporter in (ow, ad, a2, m1, m2, st)), 'group reports left behind';
 
   perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
 end $$;
@@ -1373,6 +1373,219 @@ begin
   delete from public.groups where id in (gpub, gpriv, gfull);
   assert not exists (select 1 from public.profiles where id::text like '7e570000-0000-4000-8000-0000000f%'), 'follow test people left behind';
   assert not exists (select 1 from public.follows where follower::text like '7e570000-%'), 'follows left behind';
+
+  perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
+end $$;
+
+-- Workout notes (20261227000001_workout_notes.sql): private feedback between a coach and a student.
+do $$
+declare
+  co constant uuid := '7e570000-0000-4000-8000-0000000000b1'; -- the coach who owns the group
+  c2 constant uuid := '7e570000-0000-4000-8000-0000000000b2'; -- another coach
+  fr constant uuid := '7e570000-0000-4000-8000-0000000000b3'; -- a free account that owns a "coaching" group
+  s  constant uuid := '7e570000-0000-4000-8000-0000000000b4'; -- the student
+  m  constant uuid := '7e570000-0000-4000-8000-0000000000b5'; -- a classmate who does not share
+  ad constant uuid := '7e570000-0000-4000-8000-0000000000b6'; -- an admin of the group
+  s3 constant uuid := '7e570000-0000-4000-8000-0000000000b7'; -- a student of the free owner
+  g  uuid; -- co's coaching group (s, m, ad)
+  g2 uuid; -- c2's coaching group
+  gf uuid; -- co's friends group (s)
+  gp uuid; -- fr's coaching group (s3)
+  nc uuid; -- the coach's note
+  ns uuid; -- the student's note
+  r jsonb;
+  who uuid;
+  x record;
+  n int;
+  checks int := 0;
+begin
+  insert into auth.users (id, email, aud, role)
+  select u, 'w' || right(u::text, 2) || '@test.invalid', 'authenticated', 'authenticated' from unnest(array[co, c2, fr, s, m, ad, s3]) u;
+  insert into public.profiles (id, name, tier) values (co, 'Coach', 'coach'), (c2, 'Coach2', 'coach'),
+    (fr, 'Free', 'free'), (s, 'Stu', 'free'), (m, 'Mia', 'free'), (ad, 'Adam', 'free'), (s3, 'Sam', 'free');
+  insert into public.groups (name, kind) values ('WN', 'coaching') returning id into g;
+  insert into public.groups (name, kind) values ('WN2', 'coaching') returning id into g2;
+  insert into public.groups (name, kind) values ('WNF', 'friends') returning id into gf;
+  insert into public.groups (name, kind) values ('WNP', 'coaching') returning id into gp;
+  insert into public.group_members (group_id, user_id, role, joined_at) values
+    (g, co, 'owner', now() - interval '5 days'), (g, s, 'member', now() - interval '3 days'),
+    (g, m, 'member', now() - interval '2 days'), (g, ad, 'admin', now() - interval '1 day'),
+    (g2, c2, 'owner', now()), (gf, co, 'owner', now()), (gf, s, 'member', now()),
+    (gp, fr, 'owner', now()), (gp, s3, 'member', now());
+  update public.group_members set share_progress = true where user_id in (s, s3);
+
+  -- Signed out: nothing.
+  perform set_config('role', 'anon', true);
+  begin perform 1 from public.workout_notes; assert false, 'signed out could read notes';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform public.send_workout_note(g, s, current_date, 'Pull', 'hi'); assert false, 'signed out wrote a note';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform public.report_workout_note(gen_random_uuid()); assert false, 'signed out reported a note';
+  exception when insufficient_privilege then checks := checks + 1; end;
+
+  -- The coach writes, the student reads. The student writes, the coach reads.
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  r := public.send_workout_note(g, s, current_date, 'Pull', E'  \nGood work.\nSlower negatives.\n ');
+  nc := (r ->> 'id')::uuid;
+  assert nc is not null and r ->> 'created_at' is not null, 'send did not return id and created_at';
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  assert (select body = E'Good work.\nSlower negatives.' and coach = co and author = co and student = s
+          from public.workout_notes where id = nc), 'the student did not read the coach''s note';
+  ns := (public.send_workout_note(g, s, current_date + 1, 'Pull', 'Thanks') ->> 'id')::uuid;
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  assert (select author = s and coach = co from public.workout_notes where id = ns), 'the coach did not read the student''s note';
+  select count(*) into n from public.workout_notes; assert n = 2, 'the coach does not see both notes';
+  checks := checks + 4;
+
+  -- No direct writes.
+  begin insert into public.workout_notes (student, coach, author, date, day, body) values (s, co, co, current_date, 'Pull', 'x');
+    assert false, 'inserted a note directly';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin update public.workout_notes set body = 'x' where id = nc; assert false, 'changed a note';
+  exception when insufficient_privilege then checks := checks + 1; end;
+
+  -- A classmate, another coach, an admin and a free owner see nothing and can't write (to s, in any group).
+  foreach who in array array[m, c2, ad, fr] loop
+    perform set_config('request.jwt.claims', json_build_object('sub', who, 'role', 'authenticated')::text, true);
+    select count(*) into n from public.workout_notes; assert n = 0, 'an outsider sees notes';
+    delete from public.workout_notes where id in (nc, ns);
+    get diagnostics n = row_count; assert n = 0, 'an outsider deleted a note';
+    begin perform public.send_workout_note(g, s, current_date, 'Pull', 'x'); assert false, 'an outsider wrote a note';
+    exception when insufficient_privilege then assert sqlerrm = 'cannot write here', 'wrong refusal: ' || sqlerrm; end;
+    begin perform public.report_workout_note(nc); assert false, 'an outsider reported a note';
+    exception when no_data_found then assert sqlerrm = 'no such note', 'wrong refusal: ' || sqlerrm; end;
+    checks := checks + 4;
+  end loop;
+
+  -- Everything else that must be refused, all with the same answer: who is calling, the group, the student.
+  for x in select * from (values
+      (co, g, m, 'a student who does not share'), (m, g, m, 'as a student who does not share'),
+      (co, g, ad, 'to an admin'), (ad, g, ad, 'as an admin'), (co, g, co, 'to himself'),
+      (c2, g2, s, 'to a student of another group'), (co, g2, s, 'in another coach''s group'),
+      (co, gf, s, 'in a friends group'), (s, gf, s, 'as a student in a friends group'),
+      (fr, gp, s3, 'as a free owner'), (s3, gp, s3, 'as a student of a free owner'),
+      (co, gen_random_uuid(), s, 'in no group')) as t(caller, grp, stu, what)
+  loop
+    perform set_config('request.jwt.claims', json_build_object('sub', x.caller, 'role', 'authenticated')::text, true);
+    begin perform public.send_workout_note(x.grp, x.stu, current_date, 'Pull', 'x'); assert false, 'wrote ' || x.what;
+    exception when insufficient_privilege then
+      assert sqlerrm = 'cannot write here', 'wrong refusal ' || x.what || ': ' || sqlerrm; checks := checks + 1; end;
+  end loop;
+
+  -- Bad date, day and body.
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  for x in select * from (values
+      (null::date, 'Pull', 'x'), (current_date - 401, 'Pull', 'x'), (current_date + 2, 'Pull', 'x'),
+      (current_date, null, 'x'), (current_date, '', 'x'), (current_date, '   ', 'x'),
+      (current_date, repeat('d', 41), 'x'), (current_date, E'a\nb', 'x'),
+      (current_date, 'Pull', null), (current_date, 'Pull', ''), (current_date, 'Pull', E' \n\n '),
+      (current_date, 'Pull', repeat('y', 501)), (current_date, 'Pull', E'a\tb')) as t(d, dy, bd)
+  loop
+    begin perform public.send_workout_note(g, s, x.d, x.dy, x.bd); assert false, 'a bad note was saved';
+    exception when raise_exception then assert sqlerrm = 'bad note', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+  end loop;
+  perform public.send_workout_note(g, s, current_date - 400, repeat('d', 40), '  ' || repeat('y', 500) || E'\n');
+  select count(*) into n from public.workout_notes; assert n = 3, 'the longest and oldest allowed note was not saved';
+  checks := checks + 1;
+
+  -- Reports: only the one who received the note; once; it survives the note.
+  begin perform public.report_workout_note(nc); assert false, 'reported his own note';
+  exception when no_data_found then checks := checks + 1; end;
+  perform public.report_workout_note(ns);
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  begin perform public.report_workout_note(ns); assert false, 'the student reported his own note';
+  exception when no_data_found then checks := checks + 1; end;
+  perform public.report_workout_note(nc);
+  perform public.report_workout_note(nc);
+  begin perform 1 from private.note_reports; assert false, 'the app read the note reports';
+  exception when insufficient_privilege then checks := checks + 1; end;
+
+  -- Delete your own only.
+  delete from public.workout_notes where id = nc;
+  get diagnostics n = row_count; assert n = 0, 'the student deleted the coach''s note';
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  delete from public.workout_notes where id = ns;
+  get diagnostics n = row_count; assert n = 0, 'the coach deleted the student''s note';
+  delete from public.workout_notes where id = nc;
+  get diagnostics n = row_count; assert n = 1, 'the coach could not delete his note';
+  reset role;
+  assert (select count(*) from private.note_reports where reporter = s and note_id = nc and author = co and coach = co
+          and student = s and body = E'Good work.\nSlower negatives.') = 1, 'the report did not survive, or was stored twice';
+  assert (select count(*) from private.note_reports where reporter = co and note_id = ns and author = s) = 1, 'the coach''s report is missing';
+  checks := checks + 6;
+
+  -- 20 reports a day.
+  insert into private.note_reports (note_id, reporter, author, student, coach, body)
+  select gen_random_uuid(), co, s, s, co, 'x' from generate_series(1, 19);
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  begin perform public.report_workout_note(ns); assert false, 'reported past 20 a day';
+  exception when raise_exception then assert sqlerrm = 'too many reports', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+
+  -- 100 notes a day per author.
+  reset role;
+  insert into public.workout_notes (student, coach, author, date, day, body)
+  select s, co, co, current_date, 'Pull', 'n' from generate_series(1, 99); -- co already has one left
+  perform set_config('role', 'authenticated', true);
+  begin perform public.send_workout_note(g, s, current_date, 'Pull', 'x'); assert false, 'wrote past 100 a day';
+  exception when raise_exception then assert sqlerrm = 'too many notes today', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  perform public.send_workout_note(g, s, current_date, 'Pull', 'the student has his own limit');
+  reset role;
+  update public.workout_notes set created_at = now() - interval '2 days' where author = co;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  nc := (public.send_workout_note(g, s, current_date, 'Pull', 'next day') ->> 'id')::uuid;
+  checks := checks + 2;
+
+  -- Sharing switched off: the coach loses sight and can't write or report; the student still reads.
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  perform public.set_progress_sharing(g, false);
+  select count(*) into n from public.workout_notes where id in (ns, nc); assert n = 2, 'the student lost his old notes';
+  begin perform public.send_workout_note(g, s, current_date, 'Pull', 'x'); assert false, 'the student wrote while not sharing';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  select count(*) into n from public.workout_notes; assert n = 0, 'the coach still sees notes after sharing was switched off';
+  begin perform public.send_workout_note(g, s, current_date, 'Pull', 'x'); assert false, 'the coach wrote after sharing was switched off';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform public.report_workout_note(ns); assert false, 'reported a note he cannot see';
+  exception when no_data_found then checks := checks + 1; end;
+  checks := checks + 2;
+
+  -- A new owner sees none of the old coach's notes, even when the student shares with him.
+  reset role;
+  update public.group_members set role = 'member' where group_id = g and user_id = ad;
+  insert into public.group_members (group_id, user_id, role) values (g, c2, 'admin');
+  delete from public.group_members where group_id = g and user_id = co;
+  assert (select role from public.group_members where group_id = g and user_id = c2) = 'owner', 'the other coach did not take over';
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  perform public.set_progress_sharing(g, true);
+  select count(*) into n from public.workout_notes where id in (ns, nc); assert n = 2, 'the student lost the old coach''s notes';
+  perform set_config('request.jwt.claims', json_build_object('sub', c2, 'role', 'authenticated')::text, true);
+  select count(*) into n from public.workout_notes; assert n = 0, 'the new owner sees the old coach''s notes';
+  perform public.send_workout_note(g, s, current_date, 'Pull', 'hello from the new coach');
+  select count(*) into n from public.workout_notes; assert n = 1, 'the new owner does not see his own note';
+  checks := checks + 4;
+
+  -- Deleting an account takes its notes and reports with it.
+  reset role;
+  delete from auth.users where id = co;
+  assert not exists (select 1 from public.workout_notes where coach = co), 'notes survived the coach''s account';
+  assert not exists (select 1 from private.note_reports where coach = co), 'reports survived the coach''s account';
+  assert exists (select 1 from public.workout_notes where student = s and coach = c2), 'the other coach''s note went too';
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  perform public.delete_my_account();
+  reset role;
+  assert not exists (select 1 from public.workout_notes where student = s), 'notes survived the student''s account';
+  checks := checks + 3;
+
+  -- Clean up.
+  delete from auth.users where id in (co, c2, fr, s, m, ad, s3);
+  delete from public.groups where id in (g, g2, gf, gp);
+  assert not exists (select 1 from public.profiles where id in (co, c2, fr, s, m, ad, s3)), 'note test people left behind';
 
   perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
 end $$;
