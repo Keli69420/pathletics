@@ -169,6 +169,18 @@ docker exec -i supabase_db_coaching-app psql -U postgres -d postgres < supabase/
 
 `supabase/config.toml` switches the sign-up hook on locally. For the app, `qa/site/config.js` points at `http://127.0.0.1:54321` with the local publishable key (`supabase status`), and `qa/site/index.html` gets that address added to `connect-src`.
 
+## Notifications setup
+
+A phone hears about a new workout note, a new plan and a changed plan (never a note's text). The database queues a line and calls the `push` function, which sends it by web push. There are no secrets to copy: the database makes its own, and the function makes the signing keys on its first run.
+
+**Once, before the app that needs it is pushed:**
+
+1. **SQL Editor**: paste all of `supabase/migrations/20261227000002_push.sql`, Run (after `20261227000001_workout_notes.sql`). Then `supabase/tests/rls.sql`: the last line must say `PASS`.
+2. **Edge Functions → Deploy a new function → Via editor**: name it `push`, paste all of `supabase/functions/push/index.ts`, Deploy. In the function's settings switch **Verify JWT** off (the database signs in with its own secret header).
+3. **SQL Editor**: run snippet 16 of `supabase/owner-snippets.sql`, then its check: `ready` must be `true`.
+
+On another Supabase project, also set the function's address: `update private.push_config set url = 'https://<project>.supabase.co/functions/v1/push';`. Sending is tested by `node --test tests/push-send.test.mjs`.
+
 ## Don't touch
 
 - The `coach.v1` storage key. If the data shape ever has to change, migrate on load and keep the old key as a backup. Adding a part beside the old ones (like `kg`) needs no migration, only the `LOGIC_V` step above.

@@ -10,7 +10,9 @@ import {
 import * as LOGIC from "./logic.js";
 import { parseKg, setKg, lastKg, fmtKg } from "./weight.js";
 import { sessionsOfAny } from "./plans.js";
-import { progressChanged, progressOnOpen } from "./coach.js";
+import { progressChanged, progressOnOpen, refreshAssignments } from "./coach.js";
+import { initPush, pushClick, pushOnOpen, pushValue, pushSettingsHtml } from "./push.js";
+import { cleanPath } from "./push-logic.js";
 import {
   initPlans, ownPlans, planPageOpen, closePlanPage, planLabel, plansListHtml, planPageHtml, plansClick, plansInput, plansBlur,
 } from "./planpages.js";
@@ -24,7 +26,7 @@ import { AVATAR_PX, cropRect, cleanAvatar } from "./picture.js";
 import { activitySnapshot, skillSnapshot } from "./share-logic.js";
 import { cleanTier, progressSnapshot, cleanDay } from "./coach-logic.js";
 import {
-  initNotes, workoutNotesHtml, notesClick, notesSubmit, notesInput, notesToggle, notesBlur, notesTapAway, heldForTyping,
+  initNotes, workoutNotesHtml, notesClick, notesSubmit, notesInput, notesToggle, notesBlur, notesTapAway, heldForTyping, freshNotes,
 } from "./notes.js";
 import {
   groupsOn, initGroups, groupsHtml, groupsClick, groupsSubmit, groupsInput, enterGroups,
@@ -748,7 +750,10 @@ const THEMES = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
 const SETTINGS = [
   { key: "profile", label: "Profile", value: () => prefs.name.trim() || "Add your name" },
   { key: "appearance", label: "Appearance", value: () => (THEMES.find(([v]) => v === prefs.theme) || THEMES[0])[1] },
-  ...(groupsOn ? [{ key: "account", label: "Account", value: accountValue }] : []),
+  ...(groupsOn ? [
+    { key: "account", label: "Account", value: accountValue },
+    { key: "notifications", label: "Notifications", value: pushValue },
+  ] : []),
   { key: "data", label: "Data & privacy", value: () => (groupsOn ? "Logs on this phone" : "On this phone") },
 ];
 
@@ -785,6 +790,8 @@ function settingHtml(key) {
       <p class="foot">System follows your phone's light or dark mode.</p>`;
   } else if (cat.key === "account") {
     body = accountHtml();
+  } else if (cat.key === "notifications") {
+    body = pushSettingsHtml();
   } else {
     body = `
       <div class="card info">
@@ -958,6 +965,10 @@ root.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-act]");
   if (!btn) return;
   const act = btn.dataset.act;
+  if (act.startsWith("w-")) {
+    pushClick(act); // nothing before it: asking for permission has to come from the tap itself
+    return;
+  }
   if (act.startsWith("n-")) {
     notesClick(act, btn);
     return;
@@ -1167,15 +1178,15 @@ pagesEl.addEventListener("click", (e) => {
   if (page === "groups") enterGroups();
 });
 
-// A tap on a Home row: open that tab (Today shows the next workout).
+// A tap on a Home row or a notification: open that tab (Today shows the next workout).
 function goTo(p) {
-  if (p === "groups") { goGroups(); return; }
   flush();
   stopShare();
   closePlanPage();
   closeMarket();
   closeFollow();
-  page = p === "today" || p === "plan" ? p : "today";
+  if (p === "groups") { goGroups(); return; }
+  page = p === "plan" || (p === "home" && homeTab) ? p : "today";
   viewing = null;
   opened = null;
   setting = null;
@@ -1203,6 +1214,16 @@ function openWorkout(date, day) {
   render();
   toTop();
   return true;
+}
+
+// A tapped notification: its tab, with what's new fetched now.
+function openFromPush(path) {
+  const to = cleanPath(path);
+  if (!to || (to === "groups" && !groupsOn)) return; // Groups loads fresh each time it opens
+  document.activeElement?.blur?.(); // a field being typed in keeps its text, and no longer holds the redraw
+  if (to === "home") freshNotes(true);
+  if (to === "plan") refreshAssignments(true);
+  goTo(to);
 }
 
 // What groups.js needs from here: the drawing helpers, his name and picture, and where he is.
@@ -1239,6 +1260,11 @@ function goPlan() {
 }
 
 initNotes({ esc, armed, render });
+initPush({
+  esc, myTier,
+  // Only where notifications show, so a late answer never redraws a page being typed on.
+  redraw: () => { if (page === "home" || (page === "profile" && !opened && (!setting || setting === "notifications"))) render(); },
+});
 initHome({
   esc, RIGHT, longDate: () => longDate(today), goTo, openWorkout, render,
   data: () => ({ logs: state.logs, today }),
@@ -1291,8 +1317,11 @@ function checkRollover() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) flush();
-  else checkRollover();
+  if (document.hidden) { flush(); return; }
+  checkRollover();
+  pushOnOpen();
+  if (page === "home") freshNotes();
+  else if (page === "plan" && !planPageOpen()) refreshAssignments();
 });
 window.addEventListener("pagehide", flush);
 window.addEventListener("pageshow", checkRollover);
@@ -1320,10 +1349,18 @@ async function start() {
   }
   render();
   progressOnOpen();
+  pushOnOpen();
+  // Opened by a notification (sw.js puts the tab after the #). Any other # is left alone.
+  const path = cleanPath(location.hash.slice(1));
+  if (path) {
+    history.replaceState(history.state, "", location.pathname + location.search);
+    openFromPush(path);
+  }
 }
 
 start();
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
+  navigator.serviceWorker.addEventListener?.("message", (e) => { if (e.data?.type === "open") openFromPush(e.data.path); });
 }

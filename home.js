@@ -4,6 +4,8 @@ import { weekStreak, totalWorkouts, thisWeek } from "./home-logic.js";
 import { groupsOn, accountValue } from "./groups.js";
 import { followingHtml } from "./follow.js";
 import { fromCoachHtml, takeNote } from "./notes.js";
+import { pushCardHtml } from "./push.js";
+import { isSharing } from "./coach.js";
 import { SOCIAL } from "./config.js";
 
 let ctx = null;
@@ -59,6 +61,7 @@ export function homeHtml() {
         <p class="eyebrow">${ctx.esc(ctx.longDate())}</p>
         <h2 class="title">Home</h2>
       </header>
+      ${groupsOn ? pushCardHtml(isSharing()) : ""}
       ${streakCard()}
       ${weekCards()}
       ${groupsOn ? fromCoachHtml() : ""}

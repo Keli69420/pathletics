@@ -1590,4 +1590,310 @@ begin
   perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
 end $$;
 
+-- Notifications (20261227000002_push.sql): phones, the queue and who is told what.
+-- Nothing is really sent: the block points the config at a made-up address, takes its own calls out of
+-- pg_net's queue before they can leave, and puts the address back. Real keys are never replaced.
+do $$
+declare
+  co constant uuid := '7e570000-0000-4000-8000-0000000000d1'; -- the coach
+  s  constant uuid := '7e570000-0000-4000-8000-0000000000d2'; -- a student with a phone
+  s2 constant uuid := '7e570000-0000-4000-8000-0000000000d3'; -- a student without one, at first
+  np constant uuid := '7e570000-0000-4000-8000-0000000000d4'; -- an account with no profile
+  marker constant text := 'http://127.0.0.1:9/pathletics-rls-test';
+  apple constant text := 'https://web.push.apple.com/rls-test-';
+  k1 constant text := repeat('A', 87);
+  k2 constant text := repeat('a', 22);
+  cfg private.push_config%rowtype; -- as it was before
+  g uuid; -- co's coaching group (s, s2)
+  p1 uuid; p2 uuid; p3 uuid;
+  r jsonb;
+  t text;
+  n int;
+  kicks int;
+  checks int := 0;
+begin
+  select * into cfg from private.push_config;
+  update private.push_config set url = marker;
+  insert into auth.users (id, email, aud, role)
+  select u, 'p' || right(u::text, 2) || '@test.invalid', 'authenticated', 'authenticated' from unnest(array[co, s, s2, np]) u;
+  insert into public.profiles (id, name, tier) values (co, 'Coach', 'coach'), (s, 'Stu', 'free'), (s2, 'Sia', 'free');
+  insert into public.groups (name, kind) values ('PN', 'coaching') returning id into g;
+  insert into public.group_members (group_id, user_id, role, share_progress) values
+    (g, co, 'owner', false), (g, s, 'member', true), (g, s2, 'member', true);
+
+  -- Signed out: nothing.
+  perform set_config('role', 'anon', true);
+  foreach t in array array[
+    'select public.push_key()', 'select public.save_push_device(''x'', ''x'', ''x'')', 'select public.remove_push_device(''x'')',
+    'select public.push_claim(''x'')', 'select public.push_keys(''x'', ''x'', ''{}'')', 'select public.push_gone(''x'', array[''x''])',
+    'select 1 from private.push_config', 'select 1 from private.push_devices', 'select 1 from private.push_queue']
+  loop
+    begin execute t; assert false, 'signed out ran: ' || t;
+    exception when insufficient_privilege then checks := checks + 1; end;
+  end loop;
+
+  -- A signed-in member: no tables, none of the function's three, no queuing.
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  foreach t in array array[
+    'select 1 from private.push_config', 'select 1 from private.push_devices', 'select 1 from private.push_queue',
+    'select public.push_claim(''x'')', 'select public.push_keys(''x'', ''x'', ''{}'')', 'select public.push_gone(''x'', array[''x''])',
+    'select private.push_kick()', 'select private.push_add(auth.uid(), ''x'', ''x'', ''x'', ''x'')']
+  loop
+    begin execute t; assert false, 'the app ran: ' || t;
+    exception when insufficient_privilege then checks := checks + 1; end;
+  end loop;
+  assert public.push_key() is not distinct from cfg.vapid_public, 'push_key is not the stored key';
+  checks := checks + 1;
+
+  -- No profile, no phone.
+  perform set_config('request.jwt.claims', json_build_object('sub', np, 'role', 'authenticated')::text, true);
+  begin perform public.save_push_device(apple || 'np', k1, k2); assert false, 'saved a phone without a profile';
+  exception when insufficient_privilege then checks := checks + 1; end;
+  begin perform public.push_key(); assert false, 'read the key without a profile';
+  exception when insufficient_privilege then checks := checks + 1; end;
+
+  -- Only the real push services, and only well-formed keys.
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  foreach t in array array[
+    'http://fcm.googleapis.com/x', 'https://example.com/x', 'https://evil.com/fcm.googleapis.com/x',
+    'https://fcm.googleapis.com.evil.com/x', 'https://web.push.apple.com.evil.com/x', 'https://evilfcm.googleapis.com/x',
+    'https://evilpush.apple.com/x', 'https://user@fcm.googleapis.com/x', 'https://fcm.googleapis.com@evil.com/x',
+    'https://fcm.googleapis.com:8443/x', 'https://evil.com\@web.push.apple.com/x', 'https://evil.com#.push.apple.com/x',
+    'https://web.push.apple.com', 'https://web.push.apple.com/a b', E'https://web.push.apple.com/a\nb',
+    apple || repeat('x', 1000), null]
+  loop
+    begin perform public.save_push_device(t, k1, k2); assert false, 'took a bad address: ' || coalesce(t, 'null');
+    exception when raise_exception then assert sqlerrm = 'bad device', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+  end loop;
+  begin perform public.save_push_device(apple || 'k', repeat('A', 86), k2); assert false, 'took a short key';
+  exception when raise_exception then assert sqlerrm = 'bad device', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.save_push_device(apple || 'k', k1, repeat('+', 22)); assert false, 'took a bad secret';
+  exception when raise_exception then assert sqlerrm = 'bad device', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+  begin perform public.save_push_device(apple || 'k', null, k2); assert false, 'took no key';
+  exception when raise_exception then assert sqlerrm = 'bad device', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+
+  -- At most 10 phones, the newest ones.
+  for n in 1 .. 12 loop perform public.save_push_device(apple || 'many-' || n, k1, k2); end loop;
+  reset role;
+  select count(*) into n from private.push_devices where user_id = co;
+  assert n = 10, 'more or fewer than 10 phones: ' || n;
+  assert not exists (select 1 from private.push_devices where endpoint in (apple || 'many-1', apple || 'many-2')), 'the oldest stayed';
+  delete from private.push_devices where user_id = co;
+  checks := checks + 2;
+
+  -- A phone moves to whoever saved it last; only your own can be removed.
+  perform set_config('role', 'authenticated', true);
+  perform public.save_push_device('https://fcm.googleapis.com/rls-test-move', k1, k2);
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  perform public.save_push_device('https://fcm.googleapis.com/rls-test-move', k1, k2);
+  reset role;
+  assert (select user_id from private.push_devices where endpoint = 'https://fcm.googleapis.com/rls-test-move') = s,
+    'the phone did not move';
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  perform public.remove_push_device('https://fcm.googleapis.com/rls-test-move');
+  reset role;
+  assert exists (select 1 from private.push_devices where endpoint = 'https://fcm.googleapis.com/rls-test-move'),
+    'removed someone else''s phone';
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  perform public.remove_push_device('https://fcm.googleapis.com/rls-test-move');
+  reset role;
+  assert not exists (select 1 from private.push_devices where user_id = s), 'could not remove your own phone';
+  checks := checks + 3;
+
+  -- One phone each for the coach and the student, on the other two services too.
+  perform set_config('role', 'authenticated', true);
+  perform public.save_push_device(apple || 's', k1, k2);
+  perform public.save_push_device('https://updates.push.services.mozilla.com/rls-test-s', k1, k2);
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  perform public.save_push_device('https://wns2-par02p.notify.windows.com/w/?token=rls-test', k1, k2);
+  reset role;
+  select count(*) into n from private.push_devices where user_id in (co, s);
+  assert n = 3, 'a real push service was refused';
+  assert not exists (select 1 from net.http_request_queue where url = marker), 'called before anything happened';
+  checks := checks + 1;
+
+  -- The coach's note: the student is told, without the text.
+  perform set_config('role', 'authenticated', true);
+  perform public.send_workout_note(g, s, current_date, 'Pull', 'PRIVATE-WORDS');
+  reset role;
+  assert (select count(*) from private.push_queue where user_id = s and title = 'Coach commented' and body = 'Pull'
+          and tag = 'note' and path = 'home') = 1, 'the student was not told of the note';
+  assert (select count(*) from private.push_queue where user_id in (co, s, s2)) = 1, 'someone else was told';
+  select count(*) into kicks from net.http_request_queue where url = marker;
+  assert kicks = 1, 'not one call for one note: ' || kicks;
+  checks := checks + 3;
+
+  -- A newer one replaces the one still waiting.
+  perform set_config('role', 'authenticated', true);
+  perform public.send_workout_note(g, s, current_date, 'Push', 'PRIVATE-WORDS');
+  reset role;
+  assert (select count(*) from private.push_queue where user_id = s) = 1
+    and (select body from private.push_queue where user_id = s) = 'Push', 'the newer note did not replace the older';
+  checks := checks + 1;
+
+  -- The student's note: the coach is told.
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', s, 'role', 'authenticated')::text, true);
+  perform public.send_workout_note(g, s, current_date, 'Legs', 'PRIVATE-WORDS');
+  reset role;
+  assert (select count(*) from private.push_queue where user_id = co and title = 'Stu wrote to you' and body = 'Legs'
+          and tag = 'note-' || s::text and path = 'groups') = 1, 'the coach was not told of the note';
+  assert not exists (select 1 from private.push_queue where user_id in (co, s, s2)
+                     and (title || body || tag || path) like '%PRIVATE-WORDS%'), 'a note''s text was queued';
+  checks := checks + 2;
+
+  -- No phone: nothing queued, nothing called.
+  select count(*) into kicks from net.http_request_queue where url = marker;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  perform public.send_workout_note(g, s2, current_date, 'Pull', 'x');
+  insert into public.plans (title, body) values ('Plan one', '{"v":1}') returning id into p1;
+  insert into public.plans (title, body) values ('Plan two', '{"v":1}') returning id into p2;
+  insert into public.plans (title, body) values ('Plan two', '{"v":2}') returning id into p3;
+  perform public.assign_plan(g, s2, p1);
+  reset role;
+  assert not exists (select 1 from private.push_queue where user_id = s2), 'queued for someone without a phone';
+  assert (select count(*) from net.http_request_queue where url = marker) = kicks, 'called for someone without a phone';
+  checks := checks + 2;
+
+  -- A plan given, then given again, swapped, and swapped for a version with the same title.
+  delete from private.push_queue where user_id in (co, s, s2);
+  perform set_config('role', 'authenticated', true);
+  perform public.assign_plan(g, s, p1);
+  reset role;
+  assert (select count(*) from private.push_queue where user_id = s and title = 'Coach gave you a plan' and body = 'Plan one'
+          and tag = 'plan' and path = 'plan') = 1, 'the student was not told of the plan';
+  delete from private.push_queue where user_id = s;
+  perform set_config('role', 'authenticated', true);
+  perform public.assign_plan(g, s, p1);
+  reset role;
+  assert not exists (select 1 from private.push_queue where user_id = s), 'told again of the same plan';
+  perform set_config('role', 'authenticated', true);
+  perform public.assign_plan(g, s, p2);
+  reset role;
+  assert (select title || '|' || body from private.push_queue where user_id = s) = 'Coach gave you a plan|Plan two',
+    'wrong words for another plan';
+  perform set_config('role', 'authenticated', true);
+  perform public.assign_plan(g, s, p3);
+  reset role;
+  assert (select title || '|' || body from private.push_queue where user_id = s) = 'Coach updated your plan|Plan two',
+    'wrong words for a new version';
+  checks := checks + 4;
+
+  -- The author changes the plan. Only a real change of title or body counts.
+  delete from private.push_queue where user_id = s;
+  select count(*) into kicks from net.http_request_queue where url = marker;
+  perform set_config('role', 'authenticated', true);
+  update public.plans set listed = false, summary = 'new', title = title, body = body where id = p3;
+  reset role;
+  assert not exists (select 1 from private.push_queue where user_id = s)
+    and (select count(*) from net.http_request_queue where url = marker) = kicks, 'told of a change that changed nothing';
+  perform set_config('role', 'authenticated', true);
+  update public.plans set body = '{"v":3}' where id = p3;
+  reset role;
+  assert (select count(*) from private.push_queue where user_id = s and title = 'Coach updated your plan' and body = 'Plan two'
+          and tag = 'plan' and path = 'plan') = 1, 'the student was not told of the change';
+  checks := checks + 2;
+
+  -- Two students with the plan: both told, one call.
+  perform set_config('role', 'authenticated', true);
+  perform public.assign_plan(g, s2, p3);
+  perform set_config('request.jwt.claims', json_build_object('sub', s2, 'role', 'authenticated')::text, true);
+  perform public.save_push_device(apple || 's2', k1, k2);
+  reset role;
+  delete from private.push_queue where user_id in (s, s2);
+  select count(*) into kicks from net.http_request_queue where url = marker;
+  perform set_config('role', 'authenticated', true);
+  perform set_config('request.jwt.claims', json_build_object('sub', co, 'role', 'authenticated')::text, true);
+  update public.plans set title = 'Plan three' where id = p3;
+  reset role;
+  assert (select count(*) from private.push_queue where user_id in (s, s2) and body = 'Plan three') = 2, 'not both were told';
+  assert (select count(*) from net.http_request_queue where url = marker) = kicks + 1, 'not one call for one change';
+  checks := checks + 2;
+
+  -- Queuing fails (no address to call): the note, the plan and the assignment are still saved.
+  delete from private.push_queue where user_id in (co, s, s2);
+  update private.push_config set url = null;
+  perform set_config('role', 'authenticated', true);
+  perform public.send_workout_note(g, s, current_date, 'Broken', 'still saved');
+  update public.plans set body = '{"v":4}' where id = p3;
+  perform public.assign_plan(g, s, p1);
+  reset role;
+  assert exists (select 1 from public.workout_notes where student = s and day = 'Broken'), 'the note was lost';
+  assert (select body = '{"v":4}'::jsonb from public.plans where id = p3), 'the plan change was lost';
+  assert (select plan_id from public.assignments where group_id = g and student = s) = p1, 'the assignment was lost';
+  assert not exists (select 1 from private.push_queue where user_id in (co, s, s2)), 'queuing did not fail';
+  update private.push_config set url = marker;
+  checks := checks + 4;
+
+  -- The function's three: the wrong hook is refused.
+  perform set_config('role', 'service_role', true);
+  foreach t in array array['select public.push_claim(''wrong'')', 'select public.push_claim(null)',
+    'select public.push_keys(''wrong'', ''x'', ''{}'')', 'select public.push_gone(''wrong'', array[''x''])']
+  loop
+    begin execute t; assert false, 'the wrong hook ran: ' || t;
+    exception when insufficient_privilege then assert sqlerrm = 'not allowed', 'wrong refusal: ' || sqlerrm; checks := checks + 1; end;
+  end loop;
+  reset role;
+
+  -- Claiming takes real people's lines too, so all of this is rolled back.
+  begin
+    delete from private.push_queue where user_id not in (co, s, s2);
+    insert into private.push_queue (user_id, title, body, tag, path, created_at) values
+      (s, 'old', 'x', 'old', 'home', now() - interval '2 days'), (s, 'first', 'b', 't1', 'home', now()),
+      (co, 'second', 'b', 't2', 'groups', now());
+    perform set_config('role', 'service_role', true);
+    r := public.push_claim(cfg.hook);
+    assert jsonb_array_length(r -> 'items') = 2, 'claim did not hand out the two fresh lines';
+    assert r #>> '{items,0,title}' = 'first' and r #>> '{items,1,title}' = 'second', 'not oldest first';
+    assert jsonb_array_length(r #> '{items,0,devices}') = 2 and r #>> '{items,0,devices,0,p256dh}' = k1
+      and r #>> '{items,0,devices,0,auth}' = k2 and r #>> '{items,0,path}' = 'home' and r #>> '{items,0,tag}' = 't1',
+      'claim did not give the phones';
+    assert r ->> 'public' is not distinct from cfg.vapid_public, 'claim gave another key';
+    assert jsonb_array_length(public.push_claim(cfg.hook) -> 'items') = 0, 'a line was handed out twice';
+    reset role;
+    assert not exists (select 1 from private.push_queue), 'the queue was not emptied';
+
+    update private.push_config set vapid_public = null, vapid_private = null;
+    perform set_config('role', 'service_role', true);
+    perform public.push_keys(cfg.hook, 'first-key', '{"d":"1"}');
+    perform public.push_keys(cfg.hook, 'second-key', '{"d":"2"}');
+    r := public.push_claim(cfg.hook);
+    assert r ->> 'public' = 'first-key' and r #>> '{private,d}' = '1', 'the first key pair was not kept';
+    raise exception using errcode = 'P9999';
+  exception when sqlstate 'P9999' then checks := checks + 7; end;
+  reset role;
+  assert (select vapid_public is not distinct from cfg.vapid_public and vapid_private is not distinct from cfg.vapid_private
+          from private.push_config), 'the keys were changed';
+  checks := checks + 1;
+
+  -- Gone phones are forgotten.
+  perform set_config('role', 'service_role', true);
+  perform public.push_gone(cfg.hook, array[apple || 's', apple || 'nothing']);
+  reset role;
+  assert not exists (select 1 from private.push_devices where endpoint = apple || 's')
+    and (select count(*) from private.push_devices where user_id = s) = 1, 'push_gone removed the wrong phones';
+  checks := checks + 1;
+
+  -- Deleting an account takes its phones and what is queued for it.
+  insert into private.push_queue (user_id, title, body, tag, path) values (s, 't', 'b', 't', 'home');
+  delete from auth.users where id = s;
+  assert not exists (select 1 from private.push_devices where user_id = s), 'phones survived their account';
+  assert not exists (select 1 from private.push_queue where user_id = s), 'queued lines survived their account';
+  checks := checks + 2;
+
+  -- Clean up.
+  delete from auth.users where id in (co, s, s2, np);
+  delete from public.groups where id = g;
+  delete from net.http_request_queue where url = marker;
+  update private.push_config set url = cfg.url;
+  assert not exists (select 1 from public.profiles where id in (co, s, s2)), 'push test people left behind';
+  assert not exists (select 1 from net.http_request_queue where url = marker), 'test calls left behind';
+
+  perform set_config('pathletics.checks', (current_setting('pathletics.checks')::int + checks)::text, false);
+end $$;
+
 select 'PASS: ' || current_setting('pathletics.checks') || ' checks' as result;

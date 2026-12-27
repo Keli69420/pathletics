@@ -12,6 +12,7 @@ import { cleanAvatar } from "./picture.js";
 import { SOCIAL } from "./config.js";
 import { initCoach, coachView, coachMember, studentsOverview, studentsSeveral, coachGroupLoad, coachGroupClick, setSharing, sendProgress, studentLoad, studentHtml } from "./coach.js";
 import { clearNotes, heldForTyping, hasNotes } from "./notes.js";
+import { pushSignedOut } from "./push.js";
 
 export const groupsOn = configured;
 
@@ -555,6 +556,7 @@ function redraw() {
 
 function failed(e) {
   if (e?.kind === "auth") {
+    pushSignedOut();
     forget();
     setSharing(false);
     clearNotes();
@@ -886,6 +888,7 @@ export async function groupsClick(act, btn) {
   if (act === "g-gogroups") { G.share = null; ctx.goGroups(); return; }
   if (act === "g-aud") { G.share.audience = btn.dataset.aud; redraw(); return; }
   if (act === "g-signout") {
+    pushSignedOut(); // first: it tells the server while still signed in
     signOut();
     setSharing(false);
     clearNotes();
@@ -959,6 +962,7 @@ export async function groupsClick(act, btn) {
       if (!ctx.armed(btn, "Tap again to delete your account")) return;
       btn.disabled = true;
       await rpc("delete_my_account");
+      pushSignedOut();
       forget();
       setSharing(false);
       clearNotes();

@@ -76,6 +76,12 @@ function refreshMine() {
   const id = sync();
   if (id) load(`student=eq.${id}`, (n) => n.student === id, { gap: GAP_MS });
 }
+// Past the minute, for a tap on a notification (`force`); or when the app comes back.
+export function freshNotes(force = false) {
+  const id = sync();
+  if (force) asked.delete(`student=eq.${id}`);
+  refreshMine();
+}
 // Everything he wrote or got as a coach: one request for a whole group's "New note" lines.
 export function loadCoachNotes(still) {
   const id = sync();

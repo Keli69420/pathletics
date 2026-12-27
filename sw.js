@@ -3,8 +3,8 @@
 // the saved copy after 1.5 s so a bad gym signal can't hang it. Proven on Yapp.
 // Only the page's own files and fonts pass through here. The client's logs never do, and neither
 // does anything to or from the Groups server: that's another address, and goes straight out.
-const CACHE = "coach-v17";
-const SHELL = ["./", "./index.html", "./styles.css", "./logic.js", "./picture.js", "./weight.js", "./plans.js", "./planpages.js", "./market-logic.js", "./market.js", "./share-logic.js", "./coach-logic.js", "./coach.js", "./notes-logic.js", "./notes.js", "./config.js", "./social.js", "./groups.js", "./home-logic.js", "./home.js", "./follow-logic.js", "./follow.js", "./app.js", "./plans/muscle-up.md", "./manifest.webmanifest", "./icon-180.png"];
+const CACHE = "coach-v18";
+const SHELL = ["./", "./index.html", "./styles.css", "./logic.js", "./picture.js", "./weight.js", "./plans.js", "./planpages.js", "./market-logic.js", "./market.js", "./share-logic.js", "./coach-logic.js", "./coach.js", "./notes-logic.js", "./notes.js", "./config.js", "./social.js", "./groups.js", "./home-logic.js", "./home.js", "./push-logic.js", "./push.js", "./follow-logic.js", "./follow.js", "./app.js", "./plans/muscle-up.md", "./manifest.webmanifest", "./icon-180.png"];
 const TIMEOUT_MS = 1500;
 const FONT_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com"];
 
@@ -50,4 +50,38 @@ self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (url.origin === location.origin) e.respondWith(newestFirst(e));
   else if (FONT_HOSTS.includes(url.hostname)) e.respondWith(fontsFromCache(e));
+});
+
+/* ---------- notifications ---------- */
+
+const PATHS = ["home", "plan", "groups"]; // the same as push-logic.js, which a worker can't import
+const pathOf = (p) => (PATHS.includes(p) ? p : "home");
+const textOf = (v) => (typeof v === "string" ? v.trim() : "");
+
+// Whatever arrives, something is shown: an iPhone takes the permission away from a silent push.
+self.addEventListener("push", (e) => {
+  let d = null;
+  try { d = e.data.json(); } catch { /* nothing, or not JSON */ }
+  const tag = textOf(d?.tag);
+  e.waitUntil(self.registration.showNotification(textOf(d?.title) || "Pathletics", {
+    body: textOf(d?.body) || "Something new for you",
+    ...(tag ? { tag, renotify: true } : {}),
+    icon: "./icon-180.png",
+    badge: "./icon-180.png",
+    data: { path: pathOf(d?.path) },
+  }));
+});
+
+async function openAt(path) {
+  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  // Only a Pathletics window: other apps live on the same origin.
+  const ours = windows.find((w) => w.url.startsWith(self.registration.scope));
+  if (!ours) return self.clients.openWindow(`./#${path}`);
+  try { await ours.focus(); } catch { /* not allowed to: it still goes to the tab */ }
+  ours.postMessage({ type: "open", path });
+}
+
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(openAt(pathOf(e.notification.data?.path)));
 });

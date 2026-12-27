@@ -91,3 +91,11 @@ order by r.created_at desc;
 
 -- 15. Remove a workout note (copy its note_id from snippet 14).
 delete from public.workout_notes where id = 'NOTE-ID';
+
+-- 16. Switch notifications on (once, after the push migration and the `push` function are in place).
+--     It wakes the function, which makes the signing keys the first time.
+select private.push_kick();
+--     A few seconds later, run this: ready must be true. If not, status says what the function answered.
+--     select vapid_public is not null as ready,
+--       (select status_code from net._http_response order by created desc limit 1) as status
+--     from private.push_config;
